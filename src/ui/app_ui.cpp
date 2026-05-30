@@ -211,6 +211,7 @@ void drawStatusWindow(AppContext* ctx) {
     ImGui::Text("Кадров TX: %llu", (unsigned long long)ctx->stats.frames_tx.load());
     ImGui::Text("Кадров RX: %llu", (unsigned long long)ctx->stats.frames_rx.load());
     ImGui::Text("Скорость RX: %.1f бит/с", ctx->stats.rx_throughput_bps.load());
+    ImGui::Text("SNR (OFDM): %.1f дБ", ctx->stats.snr_db.load());
 
     ImGui::Separator();
     ImGui::TextDisabled("Спектрограмма и водопад — этап 3 (ImPlot).");

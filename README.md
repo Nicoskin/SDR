@@ -62,7 +62,7 @@ SoapySDR и FFTW3 подключаются автоматически, если 
 ## Статус (этапы)
 
 - [x] Этап 1 — каркас: RuntimeConfig+INI, GUI, `IPhy`/`ISampleIO`, LoopbackIO, NullPhy
-- [ ] Этап 2 — порт OFDM (QAM/OFDM/Segmenter/sync) под RuntimeConfig
+- [x] Этап 2 — порт OFDM в `lib/` (fft, qam, PSS/SSS/пилоты, ofdm mod/demod, freq sync) под `OfdmParams`; `OfdmPhy` + `SlotFramer` (длина+CRC32). Round-trip BER=0 на loopback @128/QPSK
 - [ ] Этап 3 — MAC+ARQ+шифрование, чат-UI, спектрограмма, UdpIO
 - [ ] Этап 4 — PlutoIO (SoapySDR) + timestamped TDD на одной Pluto+
 - [ ] Этап 5 — LoRa (CSS)

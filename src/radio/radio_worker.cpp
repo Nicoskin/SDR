@@ -94,6 +94,7 @@ void runRadio(AppContext* ctx) {
         int n = io->receive(rx, rx_chunk, /*timeout_ms=*/100);
         if (n > 0) {
             auto frames = phy->demodulate(rx);
+            if (!frames.empty()) ctx->stats.snr_db = phy->lastSnrDb();
             for (const auto& f : frames) {
                 ctx->stats.frames_rx.fetch_add(1);
                 bits_in_window += static_cast<uint64_t>(f.size()) * 8;

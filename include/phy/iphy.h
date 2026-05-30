@@ -24,6 +24,9 @@ public:
 
     // Имя для UI/логов.
     virtual const char* name() const = 0;
+
+    // Оценка SNR/SINR последнего принятого кадра (дБ). 0, если не поддерживается.
+    virtual double lastSnrDb() const { return 0.0; }
 };
 
 // Фабрика PHY по конфигу. Бросает std::runtime_error для нереализованных режимов.

@@ -10,6 +10,7 @@ endif()
 set(THIRD_PARTY_DIR ${PROJECT_SOURCE_DIR}/thirdparty)
 set(SRC_DIR         ${PROJECT_SOURCE_DIR}/src)
 set(INCLUDE_DIR     ${PROJECT_SOURCE_DIR}/include)
+set(LIB_DIR         ${PROJECT_SOURCE_DIR}/lib)
 
 # ---- Обязательные зависимости (UI) ----------------------------------------
 find_package(SDL2 REQUIRED)
@@ -63,11 +64,12 @@ if(WITH_IMPLOT)
     target_compile_options(implot PRIVATE -fPIC)
 endif()
 
-# ---- Исходники приложения --------------------------------------------------
+# ---- Исходники приложения + DSP-библиотека (lib/) --------------------------
 file(GLOB_RECURSE APP_SOURCES CONFIGURE_DEPENDS ${SRC_DIR}/*.cpp)
+file(GLOB_RECURSE LIB_SOURCES CONFIGURE_DEPENDS ${LIB_DIR}/*.cpp)
 
-add_executable(sdr ${APP_SOURCES})
-target_include_directories(sdr PRIVATE ${INCLUDE_DIR})
+add_executable(sdr ${APP_SOURCES} ${LIB_SOURCES})
+target_include_directories(sdr PRIVATE ${INCLUDE_DIR} ${LIB_DIR})
 target_link_libraries(sdr PRIVATE
     imgui
     ${SDL2_LIBRARIES}
