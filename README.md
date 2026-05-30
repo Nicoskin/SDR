@@ -56,14 +56,25 @@ SoapySDR и FFTW3 подключаются автоматически, если 
 ./build/sdr transport=pluto rf.pluto_uri=usb:1.4.5 chat.nickname=alice
 ```
 
-Запустите два экземпляра для чата. На этапе 1 доступен только `transport=loopback`
-+ `phy=null` (демонстрация конвейера: отправленное сообщение возвращается петлёй).
+### Диалог двух экземпляров без эфира (UDP)
+
+Окно 1 (Алиса) и окно 2 (Боб) на одном ПК — порты rx/tx зеркальны:
+```bash
+./build/sdr transport=udp phy=ofdm udp.rx_port=52000 udp.tx_port=52001 chat.nickname=alice crypto.type=aes crypto.key=secret
+./build/sdr transport=udp phy=ofdm udp.rx_port=52001 udp.tx_port=52000 chat.nickname=bob   crypto.type=aes crypto.key=secret
+```
+В GUI: задайте параметры (или секцию UDP), нажмите «Открыть чат». Шифрование и
+ключ должны совпадать у обоих. Галочка «Спектрограмма» в окне чата включает
+водопад и показывает скорость.
+
+`transport=loopback` + `phy=null|ofdm` — одиночная петля (сообщение возвращается
+себе же эхом) для проверки конвейера без второго экземпляра.
 
 ## Статус (этапы)
 
 - [x] Этап 1 — каркас: RuntimeConfig+INI, GUI, `IPhy`/`ISampleIO`, LoopbackIO, NullPhy
 - [x] Этап 2 — порт OFDM в `lib/` (fft, qam, PSS/SSS/пилоты, ofdm mod/demod, freq sync) под `OfdmParams`; `OfdmPhy` + `SlotFramer` (длина+CRC32). Round-trip BER=0 на loopback @128/QPSK
-- [ ] Этап 3 — MAC+ARQ+шифрование, чат-UI, спектрограмма, UdpIO
+- [x] Этап 3 — MAC+ARQ (seq/ACK/ретрансмит/дедуп), шифрование (XOR + AES-128-CTR, без внешних либ, AES сверен с FIPS-197), `UdpIO` (диалог двух экземпляров без эфира), спектрограмма-водопад (ImPlot) + скорость в окне чата. Сквозной тест UDP+OFDM+MAC+AES+ARQ — PASS
 - [ ] Этап 4 — PlutoIO (SoapySDR) + timestamped TDD на одной Pluto+
 - [ ] Этап 5 — LoRa (CSS)
 - [ ] Этап 6 — SC-OFDM и MIMO 2x2

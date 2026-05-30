@@ -27,9 +27,22 @@ std::vector<cd> OFDM_demod::demodulate(const std::vector<cd>& signal) {
     auto indexs_pss = find_ind_pss(corr_pss, 0.87f);
     if (indexs_pss.empty()) return demod_signal;
     sinr(signal, indexs_pss[0]);
-    if (indexs_pss.back() >
-        static_cast<int>(signal.size()) - (p.n_fft + CP_len) * p.syms_per_slot)
-        indexs_pss.pop_back();
+
+    // Оставляем только слоты, полностью помещающиеся в сигнале (иначе
+    // extract_slots вышел бы за границы — внутри OpenMP это фатально).
+    int CPs_len;
+    if (p.cp_mode == 0)
+        CPs_len = static_cast<int>(p.n_fft / 12.8 + (p.n_fft / 12.8 * 0.9) * (p.syms_per_slot - 1));
+    else
+        CPs_len = p.n_fft / 4 * p.syms_per_slot;
+    int need = p.n_fft * (p.syms_per_slot + 1) + CPs_len;
+    {
+        std::vector<int> fit;
+        for (int idx : indexs_pss)
+            if (idx >= 0 && idx + need <= static_cast<int>(signal.size())) fit.push_back(idx);
+        indexs_pss = std::move(fit);
+    }
+    if (indexs_pss.empty()) return demod_signal;
 
     std::vector<std::vector<cd>> demod_slot_results(indexs_pss.size());
 
@@ -50,6 +63,7 @@ std::vector<cd> OFDM_demod::demodulate(const std::vector<cd>& signal) {
 std::vector<cd> OFDM_demod::demodulateSlot(const std::vector<cd>& signal, size_t n_slot,
                                            const std::vector<int>& indexs_pss, const OFDM_Data_S& data) {
     auto one_slot = extract_slots(signal, indexs_pss, static_cast<int>(n_slot));
+    if (static_cast<int>(one_slot.size()) < p.n_fft + CP_len) return {};
     auto corr_cp_arr = corr_cp(one_slot);
     auto indexs_cp = find_ind_cp(corr_cp_arr);
     std::vector<cd> demod_slot;
@@ -148,7 +162,9 @@ std::vector<int> OFDM_demod::find_ind_pss(const std::vector<double> corr, float 
 }
 
 std::vector<cd> OFDM_demod::extract_slots(const std::vector<cd>& signal, const std::vector<int>& indices, int n_slot) {
-    if (n_slot >= static_cast<int>(indices.size())) throw std::out_of_range("Неверный номер слота");
+    // Не бросаем исключений (вызывается внутри OpenMP): при выходе за границы
+    // возвращаем пустой вектор — вызывающий пропустит слот.
+    if (n_slot >= static_cast<int>(indices.size())) return {};
 
     int CPs_len;
     if (p.cp_mode == 0)
@@ -159,22 +175,21 @@ std::vector<cd> OFDM_demod::extract_slots(const std::vector<cd>& signal, const s
     int start_index = indices[n_slot] + p.n_fft;
     int end_index = start_index + p.n_fft * p.syms_per_slot + CPs_len;
 
-    if (end_index > static_cast<int>(signal.size()))
-        throw std::out_of_range("extract_slots -> Диапазон превышает размер сигнала");
-
+    if (start_index < 0 || end_index > static_cast<int>(signal.size())) return {};
     return std::vector<cd>(signal.begin() + start_index, signal.begin() + end_index);
 }
 
 std::vector<cd> OFDM_demod::extract_symb(const std::vector<cd>& signal, const std::vector<int>& indices, int n_symb) {
-    if (n_symb >= static_cast<int>(indices.size())) throw std::out_of_range("Неверный номер символа");
+    // Всегда возвращаем n_fft отсчётов (недостающие — нули), без исключений.
+    std::vector<cd> result(p.n_fft, cd(0, 0));
+    if (n_symb >= static_cast<int>(indices.size())) return result;
 
     int start_index = indices[n_symb] + CP_len;
-    int end_index = start_index + p.n_fft;
-
-    if (end_index > static_cast<int>(signal.size()))
-        throw std::out_of_range("extract_symb -> Диапазон превышает размер сигнала");
-
-    return std::vector<cd>(signal.begin() + start_index, signal.begin() + end_index);
+    for (int i = 0; i < p.n_fft; ++i) {
+        int s = start_index + i;
+        if (s >= 0 && s < static_cast<int>(signal.size())) result[i] = signal[s];
+    }
+    return result;
 }
 
 std::vector<double> OFDM_demod::corr_cp(const std::vector<cd>& slot_signal) {

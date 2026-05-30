@@ -4,9 +4,12 @@
 #include "core/concurrent_queue.h"
 #include "core/runtime_config.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <mutex>
 #include <string>
+#include <vector>
 
 namespace sdr {
 
@@ -16,20 +19,75 @@ struct ChatMessage {
     Origin      origin = Origin::Local;
     std::string author;
     std::string text;
-    long long   epoch_ms = 0; // время постановки/получения
-    bool        acked    = false; // для исходящих с ARQ
+    long long   epoch_ms = 0;      // время постановки/получения
+    bool        acked    = false;  // для исходящих с ARQ
+
+    // Идентификатор клиента (назначается UI), переживает путь UI->MAC и
+    // возвращается в квитанции, чтобы UI отметил доставку нужного сообщения.
+    uint32_t    client_id = 0;
+
+    // Служебная квитанция доставки (не отображается как текст): ack_notice=true
+    // означает "сообщение с client_id доставлено (failed=false) или потеряно".
+    bool        ack_notice = false;
+    bool        failed     = false;
+
+    // Передача файла.
+    bool                 is_file = false;
+    std::string          filename;
+    std::vector<uint8_t> file_data;
 };
 
 // Метрики линка, обновляются потоком радио, читаются UI.
 struct LinkStats {
     std::atomic<double>   tx_throughput_bps{0.0};
     std::atomic<double>   rx_throughput_bps{0.0};
+    std::atomic<double>   rx_avg_bps{0.0};
+    std::atomic<double>   rx_max_bps{0.0};
     std::atomic<uint64_t> frames_tx{0};
     std::atomic<uint64_t> frames_rx{0};
     std::atomic<uint64_t> frames_crc_ok{0};
     std::atomic<uint64_t> frames_crc_bad{0};
     std::atomic<double>   snr_db{0.0};
     std::atomic<bool>     link_up{false};
+
+    // ARQ
+    std::atomic<uint64_t> acks{0};
+    std::atomic<uint64_t> retransmits{0};
+    std::atomic<uint64_t> dropped{0};
+    std::atomic<uint64_t> unacked{0}; // текущее число ожидающих ACK кадров
+};
+
+// Буфер спектрограммы (водопад). Заполняется потоком радио, читается UI.
+struct SpectrumBuffer {
+    std::atomic<bool> enabled{false};
+    std::atomic<int>  fft_size{256};   // размер FFT (бины спектра)
+    std::atomic<int>  interval_ms{50}; // период добавления строки (скорость прокрутки)
+    std::atomic<bool> paused{false};
+    mutable std::mutex mu;
+    int bins = 0;
+    int rows = 96;                  // высота водопада (число строк истории)
+    std::vector<float> waterfall;   // rows*bins, строка 0 — новейшая (дБ)
+    std::vector<float> latest;      // текущий спектр (дБ), длина bins
+
+    void push(const std::vector<float>& row_db) {
+        std::lock_guard<std::mutex> l(mu);
+        int b = static_cast<int>(row_db.size());
+        if (b != bins) {
+            bins = b;
+            waterfall.assign(static_cast<size_t>(rows) * bins, -120.0f);
+        }
+        if (bins == 0) return;
+        for (int r = rows - 1; r > 0; --r)
+            std::copy_n(&waterfall[static_cast<size_t>(r - 1) * bins], bins,
+                        &waterfall[static_cast<size_t>(r) * bins]);
+        std::copy(row_db.begin(), row_db.end(), waterfall.begin());
+        latest = row_db;
+    }
+
+    void snapshot(std::vector<float>& wf, std::vector<float>& last, int& b, int& r) const {
+        std::lock_guard<std::mutex> l(mu);
+        wf = waterfall; last = latest; b = bins; r = rows;
+    }
 };
 
 // Разделяемое состояние приложения. Конфиг защищён мьютексом, т.к. GUI его
@@ -47,6 +105,7 @@ struct AppContext {
     ConcurrentQueue<ChatMessage> rx_messages;
 
     LinkStats stats;
+    SpectrumBuffer spectrum;
 
     // Снимок конфига для потока радио (копия под локом).
     RuntimeConfig snapshot() const {

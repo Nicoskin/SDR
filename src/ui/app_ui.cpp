@@ -4,6 +4,7 @@
 #include "radio/radio_controller.h"
 
 #include "imgui.h"
+#include "imgui_internal.h"
 #include "backends/imgui_impl_sdl2.h"
 #include "backends/imgui_impl_opengl3.h"
 #ifdef SDR_HAVE_IMPLOT
@@ -15,6 +16,11 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -28,10 +34,7 @@ bool enumCombo(const char* label, int* current, const char* const* items, int co
     if (ImGui::BeginCombo(label, items[*current])) {
         for (int i = 0; i < count; ++i) {
             bool selected = (*current == i);
-            if (ImGui::Selectable(items[i], selected)) {
-                *current = i;
-                changed = true;
-            }
+            if (ImGui::Selectable(items[i], selected)) { *current = i; changed = true; }
             if (selected) ImGui::SetItemDefaultFocus();
         }
         ImGui::EndCombo();
@@ -39,21 +42,85 @@ bool enumCombo(const char* label, int* current, const char* const* items, int co
     return changed;
 }
 
-// Возвращает false, если пользователь закрыл окно чата.
+std::string baseName(const std::string& path) {
+    auto slash = path.find_last_of("/\\");
+    return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+
+// Встроенный браузер файлов (модалка). Навигация по std::filesystem; выбор
+// файла кладёт его полный путь в selected и закрывает попап.
+void drawFileBrowser(std::filesystem::path& cwd, std::string& selected) {
+    ImGui::SetNextWindowSize(ImVec2(560, 420), ImGuiCond_FirstUseEver);
+    if (!ImGui::BeginPopupModal("Выбор файла", nullptr)) return;
+
+    ImGui::TextWrapped("%s", cwd.string().c_str());
+    ImGui::Separator();
+    ImGui::BeginChild("flist", ImVec2(0, -ImGui::GetFrameHeightWithSpacing() - 4), true);
+
+    if (cwd.has_parent_path() && ImGui::Selectable("[ .. ]")) cwd = cwd.parent_path();
+
+    std::vector<std::filesystem::path> dirs, files;
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(cwd, ec), end; it != end; it.increment(ec)) {
+        std::error_code ec2;
+        if (it->is_directory(ec2)) dirs.push_back(it->path());
+        else                       files.push_back(it->path());
+    }
+    auto byName = [](const std::filesystem::path& a, const std::filesystem::path& b) {
+        return a.filename().string() < b.filename().string();
+    };
+    std::sort(dirs.begin(), dirs.end(), byName);
+    std::sort(files.begin(), files.end(), byName);
+
+    for (auto& d : dirs) {
+        std::string label = "[ " + d.filename().string() + " ]";
+        if (ImGui::Selectable(label.c_str())) cwd = d;
+    }
+    for (auto& f : files) {
+        if (ImGui::Selectable(f.filename().string().c_str())) {
+            selected = f.string();
+            ImGui::CloseCurrentPopup();
+        }
+    }
+    ImGui::EndChild();
+
+    if (ImGui::Button("Отмена")) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+}
+
+// --------------------------- Окно чата -------------------------------------
+
 bool drawChatWindow(AppContext* ctx, std::vector<ChatMessage>& log) {
-    // Забираем все новые входящие сообщения.
+    // Забираем входящие сообщения и квитанции доставки.
     while (auto msg = ctx->rx_messages.tryPop()) {
+        if (msg->ack_notice) {
+            for (auto it = log.rbegin(); it != log.rend(); ++it) {
+                if (it->origin == ChatMessage::Origin::Local && it->client_id == msg->client_id) {
+                    it->acked = !msg->failed;
+                    it->failed = msg->failed;
+                    break;
+                }
+            }
+            continue;
+        }
         log.push_back(*msg);
         if (log.size() > 1000) log.erase(log.begin(), log.begin() + (log.size() - 1000));
     }
 
+    ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.62f, vp->WorkPos.y + 20),
+                            ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(vp->WorkSize.x * 0.34f, vp->WorkSize.y * 0.6f),
+                            ImGuiCond_FirstUseEver);
     bool open = true;
-    ImGui::SetNextWindowSize(ImVec2(460, 520), ImGuiCond_FirstUseEver);
     ImGui::Begin("Чат", &open);
 
-    const float footer = ImGui::GetFrameHeightWithSpacing() + 4.0f;
-    ImGui::BeginChild("scroll", ImVec2(0, -footer), true,
-                      ImGuiWindowFlags_HorizontalScrollbar);
+    ImGui::Text("скорость: сред %.0f / макс %.0f бит/с",
+                ctx->stats.rx_avg_bps.load(), ctx->stats.rx_max_bps.load());
+    ImGui::Separator();
+
+    const float footer = ImGui::GetFrameHeightWithSpacing() * 2.0f + 6.0f;
+    ImGui::BeginChild("scroll", ImVec2(0, -footer), true, ImGuiWindowFlags_HorizontalScrollbar);
     for (const auto& m : log) {
         ImVec4 color;
         const char* tag;
@@ -65,41 +132,130 @@ bool drawChatWindow(AppContext* ctx, std::vector<ChatMessage>& log) {
         ImGui::TextColored(color, "[%s]", tag);
         ImGui::SameLine();
         ImGui::TextWrapped("%s", m.text.c_str());
+        if (m.origin == ChatMessage::Origin::Local) {
+            ImGui::SameLine();
+            if (m.failed)     ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), " (не доставлено)");
+            else if (m.acked) ImGui::TextColored(ImVec4(0.5f, 1.0f, 0.5f, 1.0f), " \xE2\x9C\x93");
+            else              ImGui::TextDisabled(" ...");
+        }
     }
-    if (ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 1.0f)
-        ImGui::SetScrollHereY(1.0f);
+    if (ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 1.0f) ImGui::SetScrollHereY(1.0f);
     ImGui::EndChild();
 
-    static char input[1024] = {0};
-    bool send = false;
-    ImGui::PushItemWidth(-80);
-    if (ImGui::InputText("##input", input, sizeof(input),
-                         ImGuiInputTextFlags_EnterReturnsTrue)) {
-        send = true;
+    static uint32_t next_client_id = 1;
+    auto nickname = [&]() {
+        std::lock_guard<std::mutex> lock(ctx->config_mutex);
+        return ctx->config.chat.nickname;
+    };
+
+    const float btnW = ImGui::CalcTextSize("Отправить").x + ImGui::GetStyle().FramePadding.x * 2.0f + 10.0f;
+    const float spacing = ImGui::GetStyle().ItemSpacing.x;
+
+    static char input[2048] = {0};
+    static bool focus_input = false;
+    static std::string selected_file;
+    static std::filesystem::path fb_cwd;
+
+    // --- панель: эмодзи + выбор файла + чип выбранного файла ---
+    if (ImGui::Button("Эмодзи")) ImGui::OpenPopup("emoji_popup");
+    ImGui::SameLine();
+    if (ImGui::Button("Файл")) {
+        if (fb_cwd.empty()) {
+            const char* home = std::getenv("HOME");
+            fb_cwd = home ? std::filesystem::path(home) : std::filesystem::current_path();
+        }
+        ImGui::OpenPopup("Выбор файла");
     }
+    if (!selected_file.empty()) {
+        ImGui::SameLine();
+        ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.4f, 1.0f), "%s", baseName(selected_file).c_str());
+        ImGui::SameLine();
+        if (ImGui::SmallButton("x##clearfile")) selected_file.clear();
+    }
+
+    if (ImGui::BeginPopup("emoji_popup")) {
+        static const char* kEmojis[] = {
+            ":)", ":D", ";)", ":(", ":P", ":O",
+            "8)", ":|", ":*", "xD", "B)", ":'(",
+            "\xE2\x99\xA5", "\xE2\x98\xBA", "\xE2\x98\xB9", "\xE2\x98\x85",
+            "\xE2\x9C\x93", "\xE2\x9C\x97", "\xE2\x86\x92", "\xE2\x99\xAA"
+        };
+        const int perRow = 6;
+        const int count = static_cast<int>(sizeof(kEmojis) / sizeof(kEmojis[0]));
+        for (int i = 0; i < count; ++i) {
+            if (ImGui::Button(kEmojis[i], ImVec2(40, 0))) {
+                size_t len = std::strlen(input);
+                std::snprintf(input + len, sizeof(input) - len, "%s", kEmojis[i]);
+            }
+            if ((i + 1) % perRow != 0 && i + 1 < count) ImGui::SameLine();
+        }
+        ImGui::EndPopup();
+    }
+
+    drawFileBrowser(fb_cwd, selected_file);
+
+    // --- строка ввода + Отправить (текст и/или выбранный файл) ---
+    if (focus_input) { ImGui::SetKeyboardFocusHere(); focus_input = false; }
+    ImGui::PushItemWidth(-(btnW + spacing));
+    bool enter = ImGui::InputText("##input", input, sizeof(input), ImGuiInputTextFlags_EnterReturnsTrue);
     ImGui::PopItemWidth();
     ImGui::SameLine();
-    if (ImGui::Button("Отправить")) send = true;
+    bool clickSend = ImGui::Button("Отправить", ImVec2(btnW, 0));
 
-    if (send && input[0] != '\0') {
-        ChatMessage m;
-        m.origin = ChatMessage::Origin::Local;
-        {
-            std::lock_guard<std::mutex> lock(ctx->config_mutex);
-            m.author = ctx->config.chat.nickname;
+    if (enter || clickSend) {
+        bool sent = false;
+        if (input[0] != '\0') {
+            ChatMessage m;
+            m.origin = ChatMessage::Origin::Local;
+            m.author = nickname();
+            m.text = input;
+            m.client_id = next_client_id++;
+            log.push_back(m);
+            ctx->tx_messages.push(m);
+            input[0] = '\0';
+            sent = true;
         }
-        m.text = input;
-        log.push_back(m);              // показываем сразу локально
-        ctx->tx_messages.push(m);      // и отправляем в радио
-        input[0] = '\0';
+        if (!selected_file.empty()) {
+            std::ifstream f(selected_file, std::ios::binary);
+            ChatMessage sys;
+            sys.origin = ChatMessage::Origin::System;
+            sys.author = "system";
+            if (!f) {
+                sys.text = "не удалось открыть файл: " + selected_file;
+                log.push_back(sys);
+            } else {
+                std::vector<uint8_t> data((std::istreambuf_iterator<char>(f)),
+                                          std::istreambuf_iterator<char>());
+                if (data.size() > 8192) {
+                    sys.text = "файл больше 8 КБ — не отправлен (демо-ограничение транспорта)";
+                    log.push_back(sys);
+                } else {
+                    std::string base = baseName(selected_file);
+                    ChatMessage m;
+                    m.origin = ChatMessage::Origin::Local;
+                    m.author = nickname();
+                    m.is_file = true;
+                    m.filename = base;
+                    m.file_data = data;
+                    m.client_id = next_client_id++;
+                    m.text = "файл: " + base + " (" + std::to_string(data.size()) + " байт)";
+                    log.push_back(m);
+                    ctx->tx_messages.push(m);
+                }
+            }
+            selected_file.clear();
+            sent = true;
+        }
+        if (sent) focus_input = true; // курсор остаётся в поле ввода
     }
 
     ImGui::End();
     return open;
 }
 
+// --------------------------- Окно настроек ---------------------------------
+
 void drawSettingsWindow(AppContext* ctx, RadioController* radio, bool* show_chat) {
-    ImGui::SetNextWindowSize(ImVec2(460, 640), ImGuiCond_FirstUseEver);
     ImGui::Begin("Настройки");
 
     std::lock_guard<std::mutex> lock(ctx->config_mutex);
@@ -120,21 +276,21 @@ void drawSettingsWindow(AppContext* ctx, RadioController* radio, bool* show_chat
     int tr = static_cast<int>(c.transport);
     if (enumCombo("Транспорт", &tr, transports, 3)) c.transport = static_cast<TransportType>(tr);
 
-    if (ImGui::CollapsingHeader("RF", ImGuiTreeNodeFlags_DefaultOpen)) {
+    // Все блоки свёрнуты, кроме «Чат».
+    if (ImGui::CollapsingHeader("RF")) {
+        // МГц: шаг по умолчанию 1 МГц (целое), но ввод вплоть до 1 Гц.
         double mhz_tx = c.rf.tx_freq_hz / 1e6, mhz_rx = c.rf.rx_freq_hz / 1e6;
         double sr = c.rf.sample_rate_hz / 1e6, bw = c.rf.bandwidth_hz / 1e6;
-        if (ImGui::InputDouble("TX freq, МГц", &mhz_tx)) c.rf.tx_freq_hz = mhz_tx * 1e6;
-        if (ImGui::InputDouble("RX freq, МГц", &mhz_rx)) c.rf.rx_freq_hz = mhz_rx * 1e6;
-        if (ImGui::InputDouble("Sample rate, МГц", &sr)) c.rf.sample_rate_hz = sr * 1e6;
-        if (ImGui::InputDouble("Полоса, МГц", &bw)) c.rf.bandwidth_hz = bw * 1e6;
-        ImGui::InputDouble("TX gain, дБ", &c.rf.tx_gain_db);
-        ImGui::InputDouble("RX gain, дБ", &c.rf.rx_gain_db);
+        if (ImGui::InputDouble("TX freq, МГц", &mhz_tx, 1.0, 10.0, "%.9g")) c.rf.tx_freq_hz = mhz_tx * 1e6;
+        if (ImGui::InputDouble("RX freq, МГц", &mhz_rx, 1.0, 10.0, "%.9g")) c.rf.rx_freq_hz = mhz_rx * 1e6;
+        if (ImGui::InputDouble("Sample rate, МГц", &sr, 1.0, 10.0, "%.9g")) c.rf.sample_rate_hz = sr * 1e6;
+        if (ImGui::InputDouble("Полоса, МГц", &bw, 1.0, 10.0, "%.9g")) c.rf.bandwidth_hz = bw * 1e6;
+        // дБ: шаг 1 (целое), но ввод до сотых.
+        ImGui::InputDouble("TX gain, дБ", &c.rf.tx_gain_db, 1.0, 5.0, "%g");
+        ImGui::InputDouble("RX gain, дБ", &c.rf.rx_gain_db, 1.0, 5.0, "%g");
     }
 
-    // OFDM: пользователь задаёт только N_FFT, тип CP и Cell ID; остальное —
-    // производные (показываются read-only). Модуляция тоже здесь (нужна только
-    // для OFDM/SC-OFDM).
-    if (ImGui::CollapsingHeader("OFDM", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (ImGui::CollapsingHeader("OFDM")) {
         int fftIdx = 0;
         for (int i = 0; i < 4; ++i) if (c.ofdm.n_fft == kOfdmFftSizes[i]) { fftIdx = i; break; }
         if (enumCombo("Поднесущих (N_FFT)", &fftIdx, fftItems, 4)) {
@@ -146,9 +302,8 @@ void drawSettingsWindow(AppContext* ctx, RadioController* radio, bool* show_chat
             c.ofdm.cp_len = cpIdx;
             applyOfdmDerived(c.ofdm);
         }
-        if (ImGui::InputInt("Cell ID (0..503)", &c.ofdm.cell_id)) {
+        if (ImGui::InputInt("Cell ID (0..503)", &c.ofdm.cell_id))
             c.ofdm.cell_id = std::max(0, std::min(503, c.ofdm.cell_id));
-        }
         int mod = static_cast<int>(c.mod);
         if (enumCombo("Модуляция", &mod, mods, 4)) c.mod = static_cast<ModType>(mod);
 
@@ -167,6 +322,16 @@ void drawSettingsWindow(AppContext* ctx, RadioController* radio, bool* show_chat
         ImGui::Checkbox("Совместимость с Semtech", &c.lora.semtech_compatible);
     }
 
+    if (ImGui::CollapsingHeader("UDP (диалог двух экземпляров)")) {
+        static char host[64];
+        std::snprintf(host, sizeof(host), "%s", c.udp.peer_host.c_str());
+        if (ImGui::InputText("Хост пира", host, sizeof(host))) c.udp.peer_host = host;
+        ImGui::InputInt("Порт приёма (rx)", &c.udp.rx_port);
+        ImGui::InputInt("Порт передачи (tx)", &c.udp.tx_port);
+        if (ImGui::Button("Поменять порты местами")) std::swap(c.udp.rx_port, c.udp.tx_port);
+        ImGui::TextDisabled("2-й экземпляр: поменяйте rx/tx местами.");
+    }
+
     if (ImGui::CollapsingHeader("Шифрование")) {
         int cr = static_cast<int>(c.crypto.type);
         if (enumCombo("Тип", &cr, cryptos, 3)) c.crypto.type = static_cast<CryptoType>(cr);
@@ -182,18 +347,15 @@ void drawSettingsWindow(AppContext* ctx, RadioController* radio, bool* show_chat
         ImGui::Checkbox("ARQ (надёжная доставка)", &c.chat.arq);
     }
 
-    // --- Действия: запуск/перезапуск/остановка радио + окно чата -----------
     ImGui::Separator();
     if (!radio->active()) {
         if (ImGui::Button("Открыть чат", ImVec2(-1, 0))) {
-            radio->start();    // снимок текущего конфига применяется при старте
+            radio->start();
             *show_chat = true;
         }
         ImGui::TextDisabled("Настройте параметры и откройте чат.");
     } else {
-        if (ImGui::Button("Применить (перезапуск радио)", ImVec2(-1, 0))) {
-            radio->start();    // start() сам останавливает старый поток
-        }
+        if (ImGui::Button("Применить (перезапуск радио)", ImVec2(-1, 0))) radio->start();
         if (ImGui::Button("Остановить", ImVec2(-1, 0))) {
             radio->stop();
             *show_chat = false;
@@ -204,19 +366,98 @@ void drawSettingsWindow(AppContext* ctx, RadioController* radio, bool* show_chat
     ImGui::End();
 }
 
+// --------------------------- Окно статуса ----------------------------------
+
 void drawStatusWindow(AppContext* ctx) {
-    ImGui::Begin("Статус и спектр");
+    ImGui::Begin("Статус");
 
     ImGui::Text("Линк: %s", ctx->stats.link_up.load() ? "активен" : "выключен");
-    ImGui::Text("Кадров TX: %llu", (unsigned long long)ctx->stats.frames_tx.load());
-    ImGui::Text("Кадров RX: %llu", (unsigned long long)ctx->stats.frames_rx.load());
-    ImGui::Text("Скорость RX: %.1f бит/с", ctx->stats.rx_throughput_bps.load());
+    ImGui::Text("Кадров TX: %llu  |  RX: %llu",
+                (unsigned long long)ctx->stats.frames_tx.load(),
+                (unsigned long long)ctx->stats.frames_rx.load());
     ImGui::Text("SNR (OFDM): %.1f дБ", ctx->stats.snr_db.load());
 
     ImGui::Separator();
-    ImGui::TextDisabled("Спектрограмма и водопад — этап 3 (ImPlot).");
+    ImGui::TextDisabled("ARQ:");
+    ImGui::Text("ACK: %llu  |  ретрансмиты: %llu",
+                (unsigned long long)ctx->stats.acks.load(),
+                (unsigned long long)ctx->stats.retransmits.load());
+    ImGui::Text("потеряно: %llu  |  ждут ACK: %llu",
+                (unsigned long long)ctx->stats.dropped.load(),
+                (unsigned long long)ctx->stats.unacked.load());
 
     ImGui::End();
+}
+
+// --------------------------- Окно спектра ----------------------------------
+
+void drawSpectrumWindow(AppContext* ctx) {
+    ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.62f,
+                                   vp->WorkPos.y + vp->WorkSize.y * 0.64f),
+                            ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(vp->WorkSize.x * 0.34f, vp->WorkSize.y * 0.33f),
+                            ImGuiCond_FirstUseEver);
+
+    bool visible = ImGui::Begin("Спектр");
+    if (visible) {
+        static const char* fftItems[] = {"128", "256", "512", "1024"};
+        static const int   fftVals[]  = {128, 256, 512, 1024};
+        int idx = 1;
+        int curFft = ctx->spectrum.fft_size.load();
+        for (int i = 0; i < 4; ++i) if (fftVals[i] == curFft) { idx = i; break; }
+        if (enumCombo("Размер FFT", &idx, fftItems, 4)) ctx->spectrum.fft_size = fftVals[idx];
+
+        int interval = ctx->spectrum.interval_ms.load();
+        int fps = interval > 0 ? std::clamp(1000 / interval, 1, 60) : 60;
+        if (ImGui::SliderInt("Скорость прокрутки", &fps, 1, 60, "%d стр/с"))
+            ctx->spectrum.interval_ms = 1000 / std::max(1, fps);
+
+        bool paused = ctx->spectrum.paused.load();
+        if (ImGui::Checkbox("Пауза", &paused)) ctx->spectrum.paused = paused;
+
+        ctx->spectrum.enabled = true;
+
+#ifdef SDR_HAVE_IMPLOT
+        std::vector<float> wf, last;
+        int bins = 0, rows = 0;
+        ctx->spectrum.snapshot(wf, last, bins, rows);
+        if (bins > 0 &&
+            ImPlot::BeginPlot("##waterfall", ImVec2(-1, -1),
+                              ImPlotFlags_NoLegend | ImPlotFlags_NoMouseText)) {
+            ImPlot::SetupAxes("частота", "время",
+                              ImPlotAxisFlags_NoDecorations, ImPlotAxisFlags_NoDecorations);
+            ImPlot::PlotHeatmap("##wf", wf.data(), rows, bins, 0.0, 0.0, nullptr,
+                                ImPlotPoint(0, 0), ImPlotPoint(1, 1));
+            ImPlot::EndPlot();
+        } else if (bins == 0) {
+            ImGui::TextDisabled("Нет данных (запустите радио и приём).");
+        }
+#else
+        ImGui::TextDisabled("Спектрограмма недоступна (собрано без ImPlot).");
+#endif
+    } else {
+        ctx->spectrum.enabled = false;
+    }
+    ImGui::End();
+}
+
+// Начальная док-раскладка: слева Статус (сверху) и Настройки (снизу),
+// Чат и Спектр — плавающие справа. Строится один раз, если нет imgui.ini.
+void buildDefaultLayout(ImGuiID dockspace_id) {
+    ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::DockBuilderRemoveNode(dockspace_id);
+    ImGui::DockBuilderAddNode(dockspace_id, ImGuiDockNodeFlags_DockSpace);
+    ImGui::DockBuilderSetNodeSize(dockspace_id, vp->Size);
+
+    ImGuiID center = dockspace_id;
+    ImGuiID left = ImGui::DockBuilderSplitNode(center, ImGuiDir_Left, 0.30f, nullptr, &center);
+    ImGuiID left_bottom = left;
+    ImGuiID left_top = ImGui::DockBuilderSplitNode(left, ImGuiDir_Up, 0.38f, nullptr, &left_bottom);
+
+    ImGui::DockBuilderDockWindow("Статус", left_top);
+    ImGui::DockBuilderDockWindow("Настройки", left_bottom);
+    ImGui::DockBuilderFinish(dockspace_id);
 }
 
 } // namespace
@@ -250,7 +491,7 @@ void runGui(AppContext* ctx, RadioController* radio) {
 
     SDL_GLContext gl_context = SDL_GL_CreateContext(window);
     SDL_GL_MakeCurrent(window, gl_context);
-    SDL_GL_SetSwapInterval(1); // vsync
+    SDL_GL_SetSwapInterval(1);
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -262,8 +503,6 @@ void runGui(AppContext* ctx, RadioController* radio) {
     io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
     ImGui::StyleColorsDark();
 
-    // Встроенный шрифт ImGui содержит только латиницу — для кириллицы грузим TTF
-    // с нужными глифами (диапазоны: латиница + кириллица).
     {
         static const char* kFontCandidates[] = {
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -273,10 +512,8 @@ void runGui(AppContext* ctx, RadioController* radio) {
             "C:/Windows/Fonts/arial.ttf",
         };
         const ImWchar* ranges = io.Fonts->GetGlyphRangesCyrillic();
-        for (const char* path : kFontCandidates) {
-            if (io.Fonts->AddFontFromFileTTF(path, 17.0f, nullptr, ranges) != nullptr)
-                break; // первый успешно загруженный
-        }
+        for (const char* path : kFontCandidates)
+            if (io.Fonts->AddFontFromFileTTF(path, 17.0f, nullptr, ranges) != nullptr) break;
     }
 
     ImGui_ImplSDL2_InitForOpenGL(window, gl_context);
@@ -284,13 +521,13 @@ void runGui(AppContext* ctx, RadioController* radio) {
 
     std::vector<ChatMessage> chat_log;
     bool show_chat = false;
+    bool layout_built = std::filesystem::exists("imgui.ini"); // не перестраивать, если есть сохранённая раскладка
 
     while (ctx->running.load()) {
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
             ImGui_ImplSDL2_ProcessEvent(&event);
-            if (event.type == SDL_QUIT)
-                ctx->running = false;
+            if (event.type == SDL_QUIT) ctx->running = false;
             if (event.type == SDL_WINDOWEVENT &&
                 event.window.event == SDL_WINDOWEVENT_CLOSE &&
                 event.window.windowID == SDL_GetWindowID(window))
@@ -301,13 +538,17 @@ void runGui(AppContext* ctx, RadioController* radio) {
         ImGui_ImplSDL2_NewFrame();
         ImGui::NewFrame();
 
-        ImGui::DockSpaceOverViewport(0, ImGui::GetMainViewport());
+        ImGuiID dockspace_id = ImGui::DockSpaceOverViewport(0, ImGui::GetMainViewport());
+        if (!layout_built) {
+            layout_built = true;
+            buildDefaultLayout(dockspace_id);
+        }
 
-        drawSettingsWindow(ctx, radio, &show_chat);
         drawStatusWindow(ctx);
-        // Окно чата открывается только после нажатия «Открыть чат».
+        drawSettingsWindow(ctx, radio, &show_chat);
+        drawSpectrumWindow(ctx);
         if (show_chat) {
-            if (!drawChatWindow(ctx, chat_log)) {  // пользователь закрыл окно
+            if (!drawChatWindow(ctx, chat_log)) {
                 show_chat = false;
                 radio->stop();
             }
