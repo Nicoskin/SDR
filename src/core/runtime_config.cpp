@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -16,6 +18,33 @@ std::string toLower(std::string s) {
     return s;
 }
 } // namespace
+
+void applyOfdmDerived(OfdmConfig& o) {
+    // Снап n_fft к ближайшему допустимому размеру.
+    bool valid = false;
+    for (int s : kOfdmFftSizes) if (o.n_fft == s) { valid = true; break; }
+    if (!valid) {
+        int best = kOfdmFftSizes[0];
+        for (int s : kOfdmFftSizes)
+            if (std::abs(s - o.n_fft) < std::abs(best - o.n_fft)) best = s;
+        o.n_fft = best;
+    }
+
+    // Используемые поднесущие по LTE-подобной нумерологии (без DC):
+    //   128->72(6РБ), 256->180(15), 512->300(25), 1024->600(50).
+    switch (o.n_fft) {
+        case 256:  o.n_used = 180; break;
+        case 512:  o.n_used = 300; break;
+        case 1024: o.n_used = 600; break;
+        case 128:
+        default:   o.n_used = 72;  break;
+    }
+
+    o.n_guard       = o.n_fft - o.n_used - 1;   // -1 на DC; для 128 даёт 55
+    o.n_rb          = o.n_used / 12;
+    o.n_pilots      = 2 * o.n_rb;               // 2 пилота на РБ; для 128 даёт 12
+    o.syms_per_slot = (o.cp_len != 0) ? 5 : 6;  // как OFDM_SYM_IN_SLOT в config.h
+}
 
 // ----- enum -> string -------------------------------------------------------
 
@@ -133,12 +162,10 @@ RuntimeConfig RuntimeConfig::fromFile(const std::string& path) {
     c.rf.buffer_size    = ini.getInt("rf", "buffer_size", c.rf.buffer_size);
     c.rf.pluto_uri      = ini.getString("rf", "pluto_uri", c.rf.pluto_uri);
 
-    c.ofdm.n_fft         = ini.getInt("ofdm", "n_fft", c.ofdm.n_fft);
-    c.ofdm.n_guard       = ini.getInt("ofdm", "n_guard", c.ofdm.n_guard);
-    c.ofdm.n_pilots      = ini.getInt("ofdm", "n_pilots", c.ofdm.n_pilots);
-    c.ofdm.cp_len        = ini.getInt("ofdm", "cp_len", c.ofdm.cp_len);
-    c.ofdm.syms_per_slot = ini.getInt("ofdm", "syms_per_slot", c.ofdm.syms_per_slot);
-    c.ofdm.cell_id       = ini.getInt("ofdm", "cell_id", c.ofdm.cell_id);
+    c.ofdm.n_fft   = ini.getInt("ofdm", "n_fft", c.ofdm.n_fft);
+    c.ofdm.cp_len  = ini.getInt("ofdm", "cp_len", c.ofdm.cp_len);
+    c.ofdm.cell_id = ini.getInt("ofdm", "cell_id", c.ofdm.cell_id);
+    applyOfdmDerived(c.ofdm); // guard/pilots/rb/syms_per_slot — производные
 
     c.lora.sf                = ini.getInt("lora", "sf", c.lora.sf);
     c.lora.bw_hz             = ini.getDouble("lora", "bw_hz", c.lora.bw_hz);
@@ -179,10 +206,7 @@ bool RuntimeConfig::toFile(const std::string& path) const {
     ini.set("rf", "pluto_uri", rf.pluto_uri);
 
     ini.set("ofdm", "n_fft", std::to_string(ofdm.n_fft));
-    ini.set("ofdm", "n_guard", std::to_string(ofdm.n_guard));
-    ini.set("ofdm", "n_pilots", std::to_string(ofdm.n_pilots));
     ini.set("ofdm", "cp_len", std::to_string(ofdm.cp_len));
-    ini.set("ofdm", "syms_per_slot", std::to_string(ofdm.syms_per_slot));
     ini.set("ofdm", "cell_id", std::to_string(ofdm.cell_id));
 
     ini.set("lora", "sf", std::to_string(lora.sf));

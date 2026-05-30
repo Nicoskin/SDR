@@ -81,7 +81,7 @@ void runRadio(AppContext* ctx) {
     auto window_start = std::chrono::steady_clock::now();
     uint64_t bits_in_window = 0;
 
-    while (ctx->running.load()) {
+    while (ctx->running.load() && ctx->radio_run.load()) {
         // 1. Передача: выгружаем все накопленные исходящие сообщения.
         while (auto msg = ctx->tx_messages.tryPop()) {
             Bytes frame = encodeMessage(*msg);

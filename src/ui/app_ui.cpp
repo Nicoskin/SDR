@@ -1,6 +1,7 @@
 #include "ui/app_ui.h"
 
 #include "core/app_context.h"
+#include "radio/radio_controller.h"
 
 #include "imgui.h"
 #include "backends/imgui_impl_sdl2.h"
@@ -12,6 +13,7 @@
 #include <SDL.h>
 #include <SDL_opengl.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -37,14 +39,17 @@ bool enumCombo(const char* label, int* current, const char* const* items, int co
     return changed;
 }
 
-void drawChatWindow(AppContext* ctx, std::vector<ChatMessage>& log) {
+// Возвращает false, если пользователь закрыл окно чата.
+bool drawChatWindow(AppContext* ctx, std::vector<ChatMessage>& log) {
     // Забираем все новые входящие сообщения.
     while (auto msg = ctx->rx_messages.tryPop()) {
         log.push_back(*msg);
         if (log.size() > 1000) log.erase(log.begin(), log.begin() + (log.size() - 1000));
     }
 
-    ImGui::Begin("Чат");
+    bool open = true;
+    ImGui::SetNextWindowSize(ImVec2(460, 520), ImGuiCond_FirstUseEver);
+    ImGui::Begin("Чат", &open);
 
     const float footer = ImGui::GetFrameHeightWithSpacing() + 4.0f;
     ImGui::BeginChild("scroll", ImVec2(0, -footer), true,
@@ -90,22 +95,23 @@ void drawChatWindow(AppContext* ctx, std::vector<ChatMessage>& log) {
     }
 
     ImGui::End();
+    return open;
 }
 
-void drawSettingsWindow(AppContext* ctx) {
+void drawSettingsWindow(AppContext* ctx, RadioController* radio, bool* show_chat) {
+    ImGui::SetNextWindowSize(ImVec2(460, 640), ImGuiCond_FirstUseEver);
     ImGui::Begin("Настройки");
 
     std::lock_guard<std::mutex> lock(ctx->config_mutex);
     RuntimeConfig& c = ctx->config;
 
-    ImGui::TextDisabled("Смена transport/phy применяется при перезапуске радио (этап 1).");
-    ImGui::Separator();
-
-    static const char* roles[]     = {"tx", "rx", "duplex"};
-    static const char* phys[]      = {"null", "ofdm", "sc-ofdm", "lora"};
+    static const char* roles[]      = {"tx", "rx", "duplex"};
+    static const char* phys[]       = {"null", "ofdm", "sc-ofdm", "lora"};
     static const char* transports[] = {"loopback", "udp", "pluto"};
-    static const char* mods[]      = {"bpsk", "qpsk", "qam16", "qam64"};
-    static const char* cryptos[]   = {"none", "xor", "aes"};
+    static const char* mods[]       = {"bpsk", "qpsk", "qam16", "qam64"};
+    static const char* cryptos[]    = {"none", "xor", "aes"};
+    static const char* fftItems[]   = {"128", "256", "512", "1024"};
+    static const char* cpItems[]    = {"обычный", "расширенный"};
 
     int role = static_cast<int>(c.role);
     if (enumCombo("Роль", &role, roles, 3)) c.role = static_cast<Role>(role);
@@ -113,8 +119,6 @@ void drawSettingsWindow(AppContext* ctx) {
     if (enumCombo("PHY", &phy, phys, 4)) c.phy = static_cast<PhyType>(phy);
     int tr = static_cast<int>(c.transport);
     if (enumCombo("Транспорт", &tr, transports, 3)) c.transport = static_cast<TransportType>(tr);
-    int mod = static_cast<int>(c.mod);
-    if (enumCombo("Модуляция", &mod, mods, 4)) c.mod = static_cast<ModType>(mod);
 
     if (ImGui::CollapsingHeader("RF", ImGuiTreeNodeFlags_DefaultOpen)) {
         double mhz_tx = c.rf.tx_freq_hz / 1e6, mhz_rx = c.rf.rx_freq_hz / 1e6;
@@ -127,13 +131,32 @@ void drawSettingsWindow(AppContext* ctx) {
         ImGui::InputDouble("RX gain, дБ", &c.rf.rx_gain_db);
     }
 
-    if (ImGui::CollapsingHeader("OFDM")) {
-        ImGui::InputInt("N_FFT", &c.ofdm.n_fft);
-        ImGui::InputInt("Guard", &c.ofdm.n_guard);
-        ImGui::InputInt("Пилоты", &c.ofdm.n_pilots);
-        ImGui::InputInt("CP (0/1)", &c.ofdm.cp_len);
-        ImGui::InputInt("Симв/слот", &c.ofdm.syms_per_slot);
-        ImGui::InputInt("Cell ID", &c.ofdm.cell_id);
+    // OFDM: пользователь задаёт только N_FFT, тип CP и Cell ID; остальное —
+    // производные (показываются read-only). Модуляция тоже здесь (нужна только
+    // для OFDM/SC-OFDM).
+    if (ImGui::CollapsingHeader("OFDM", ImGuiTreeNodeFlags_DefaultOpen)) {
+        int fftIdx = 0;
+        for (int i = 0; i < 4; ++i) if (c.ofdm.n_fft == kOfdmFftSizes[i]) { fftIdx = i; break; }
+        if (enumCombo("Поднесущих (N_FFT)", &fftIdx, fftItems, 4)) {
+            c.ofdm.n_fft = kOfdmFftSizes[fftIdx];
+            applyOfdmDerived(c.ofdm);
+        }
+        int cpIdx = c.ofdm.cp_len ? 1 : 0;
+        if (enumCombo("Циклический префикс", &cpIdx, cpItems, 2)) {
+            c.ofdm.cp_len = cpIdx;
+            applyOfdmDerived(c.ofdm);
+        }
+        if (ImGui::InputInt("Cell ID (0..503)", &c.ofdm.cell_id)) {
+            c.ofdm.cell_id = std::max(0, std::min(503, c.ofdm.cell_id));
+        }
+        int mod = static_cast<int>(c.mod);
+        if (enumCombo("Модуляция", &mod, mods, 4)) c.mod = static_cast<ModType>(mod);
+
+        ImGui::Separator();
+        ImGui::TextDisabled("Производные (LTE-нумерология):");
+        ImGui::Text("Используемые поднесущие: %d", c.ofdm.n_used);
+        ImGui::Text("Защитные: %d   |   Пилоты: %d", c.ofdm.n_guard, c.ofdm.n_pilots);
+        ImGui::Text("Ресурсных блоков: %d   |   Символов/слот: %d", c.ofdm.n_rb, c.ofdm.syms_per_slot);
     }
 
     if (ImGui::CollapsingHeader("LoRa")) {
@@ -159,6 +182,25 @@ void drawSettingsWindow(AppContext* ctx) {
         ImGui::Checkbox("ARQ (надёжная доставка)", &c.chat.arq);
     }
 
+    // --- Действия: запуск/перезапуск/остановка радио + окно чата -----------
+    ImGui::Separator();
+    if (!radio->active()) {
+        if (ImGui::Button("Открыть чат", ImVec2(-1, 0))) {
+            radio->start();    // снимок текущего конфига применяется при старте
+            *show_chat = true;
+        }
+        ImGui::TextDisabled("Настройте параметры и откройте чат.");
+    } else {
+        if (ImGui::Button("Применить (перезапуск радио)", ImVec2(-1, 0))) {
+            radio->start();    // start() сам останавливает старый поток
+        }
+        if (ImGui::Button("Остановить", ImVec2(-1, 0))) {
+            radio->stop();
+            *show_chat = false;
+        }
+        ImGui::TextDisabled("Изменения применяются по «Применить».");
+    }
+
     ImGui::End();
 }
 
@@ -178,7 +220,7 @@ void drawStatusWindow(AppContext* ctx) {
 
 } // namespace
 
-void runGui(AppContext* ctx) {
+void runGui(AppContext* ctx, RadioController* radio) {
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_TIMER) != 0) {
         std::fprintf(stderr, "SDL_Init error: %s\n", SDL_GetError());
         ctx->running = false;
@@ -219,10 +261,28 @@ void runGui(AppContext* ctx) {
     io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
     ImGui::StyleColorsDark();
 
+    // Встроенный шрифт ImGui содержит только латиницу — для кириллицы грузим TTF
+    // с нужными глифами (диапазоны: латиница + кириллица).
+    {
+        static const char* kFontCandidates[] = {
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
+            "C:/Windows/Fonts/segoeui.ttf",
+            "C:/Windows/Fonts/arial.ttf",
+        };
+        const ImWchar* ranges = io.Fonts->GetGlyphRangesCyrillic();
+        for (const char* path : kFontCandidates) {
+            if (io.Fonts->AddFontFromFileTTF(path, 17.0f, nullptr, ranges) != nullptr)
+                break; // первый успешно загруженный
+        }
+    }
+
     ImGui_ImplSDL2_InitForOpenGL(window, gl_context);
     ImGui_ImplOpenGL3_Init(glsl_version);
 
     std::vector<ChatMessage> chat_log;
+    bool show_chat = false;
 
     while (ctx->running.load()) {
         SDL_Event event;
@@ -242,9 +302,15 @@ void runGui(AppContext* ctx) {
 
         ImGui::DockSpaceOverViewport(0, ImGui::GetMainViewport());
 
-        drawChatWindow(ctx, chat_log);
-        drawSettingsWindow(ctx);
+        drawSettingsWindow(ctx, radio, &show_chat);
         drawStatusWindow(ctx);
+        // Окно чата открывается только после нажатия «Открыть чат».
+        if (show_chat) {
+            if (!drawChatWindow(ctx, chat_log)) {  // пользователь закрыл окно
+                show_chat = false;
+                radio->stop();
+            }
+        }
 
         ImGui::Render();
         glViewport(0, 0, (int)io.DisplaySize.x, (int)io.DisplaySize.y);

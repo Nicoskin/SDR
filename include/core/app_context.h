@@ -35,7 +35,8 @@ struct LinkStats {
 // Разделяемое состояние приложения. Конфиг защищён мьютексом, т.к. GUI его
 // редактирует в рантайме, а поток радио читает.
 struct AppContext {
-    std::atomic<bool> running{true};
+    std::atomic<bool> running{true};      // живёт всё приложение (false = выход)
+    std::atomic<bool> radio_run{false};   // запущен ли поток радио (старт/стоп из UI)
 
     // Конфиг + защита для живого редактирования из GUI.
     RuntimeConfig            config;

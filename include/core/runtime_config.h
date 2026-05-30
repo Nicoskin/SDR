@@ -28,14 +28,28 @@ struct RfConfig {
 };
 
 // Параметры OFDM (замена config.h #define из OFDM_transceiver).
+// Пользователь задаёт только n_fft, cp_len и cell_id; остальные поля —
+// производные, считаются applyOfdmDerived() по LTE-подобной нумерологии.
 struct OfdmConfig {
-    int n_fft         = 128;
+    // --- задаются пользователем ---
+    int n_fft   = 128;        // строго одно из kOfdmFftSizes
+    int cp_len  = 0;          // 0 = обычный (normal), 1 = расширенный (extended)
+    int cell_id = 0;          // N_CELL_ID (для PSS/SSS)
+
+    // --- производные (read-only, заполняются applyOfdmDerived) ---
+    int n_used        = 72;   // используемые поднесущие (без DC)
     int n_guard       = 55;   // защитные поднесущие (G_SUBCAR)
     int n_pilots      = 12;
-    int cp_len        = 0;    // 0 = normal, 1 = extended
+    int n_rb          = 6;    // ресурсных блоков
     int syms_per_slot = 6;    // OFDM_SYM_IN_SLOT
-    int cell_id       = 0;    // N_CELL_ID (для PSS/SSS)
 };
+
+// Допустимые размеры FFT для OFDM (число поднесущих).
+inline constexpr int kOfdmFftSizes[] = {128, 256, 512, 1024};
+
+// Пересчитывает производные параметры OFDM из n_fft и cp_len.
+// При недопустимом n_fft снапит к ближайшему разрешённому.
+void applyOfdmDerived(OfdmConfig& o);
 
 // Параметры LoRa-подобного CSS-модема.
 struct LoraConfig {

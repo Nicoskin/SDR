@@ -1,11 +1,10 @@
 #include "core/app_context.h"
 #include "core/runtime_config.h"
-#include "radio/radio_worker.h"
+#include "radio/radio_controller.h"
 #include "ui/app_ui.h"
 
 #include <cstdio>
 #include <string>
-#include <thread>
 
 int main(int argc, char** argv) {
     // Путь к конфигу: первый аргумент без '=' (иначе config/default.ini).
@@ -28,14 +27,14 @@ int main(int argc, char** argv) {
                 sdr::toString(ctx.config.phy),
                 sdr::toString(ctx.config.role));
 
-    // Поток радио + GUI на основном потоке.
-    std::thread radio(sdr::runRadio, &ctx);
-    sdr::runGui(&ctx);   // блокирует до закрытия окна, выставляет running=false
+    // Радио стартует по кнопке из GUI («Открыть чат»), не на старте процесса.
+    sdr::RadioController radio(&ctx);
+    sdr::runGui(&ctx, &radio); // блокирует до закрытия окна, выставляет running=false
 
     ctx.running = false;
+    radio.stop();
     ctx.tx_messages.close();
     ctx.rx_messages.close();
-    if (radio.joinable()) radio.join();
 
     return 0;
 }

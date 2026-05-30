@@ -4,10 +4,11 @@
 namespace sdr {
 
 struct AppContext;
+class RadioController;
 
 // Запуск GUI на основном потоке. Возвращается после закрытия окна;
 // устанавливает ctx->running = false при выходе.
-void runGui(AppContext* ctx);
+void runGui(AppContext* ctx, RadioController* radio);
 
 } // namespace sdr
 
