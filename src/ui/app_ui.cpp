@@ -6,15 +6,15 @@
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "backends/imgui_impl_sdl2.h"
-#include "backends/imgui_impl_opengl3.h"
+#include "backends/imgui_impl_sdlrenderer2.h"
 #ifdef SDR_HAVE_IMPLOT
 #include "implot.h"
 #endif
 
 #include <SDL.h>
-#include <SDL_opengl.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -47,13 +47,45 @@ std::string baseName(const std::string& path) {
     return slash == std::string::npos ? path : path.substr(slash + 1);
 }
 
+// Нормализует путь: Windows-вид (C:\Users\..) -> WSL (/mnt/c/Users/..).
+std::string normalizePath(std::string p) {
+    if (p.size() >= 2 && std::isalpha(static_cast<unsigned char>(p[0])) && p[1] == ':') {
+        char drive = static_cast<char>(std::tolower(static_cast<unsigned char>(p[0])));
+        std::string rest = p.substr(2);
+        for (auto& ch : rest) if (ch == '\\') ch = '/';
+        return std::string("/mnt/") + drive + rest;
+    }
+    return p;
+}
+
 // Встроенный браузер файлов (модалка). Навигация по std::filesystem; выбор
 // файла кладёт его полный путь в selected и закрывает попап.
 void drawFileBrowser(std::filesystem::path& cwd, std::string& selected) {
     ImGui::SetNextWindowSize(ImVec2(560, 420), ImGuiCond_FirstUseEver);
     if (!ImGui::BeginPopupModal("Выбор файла", nullptr)) return;
 
-    ImGui::TextWrapped("%s", cwd.string().c_str());
+    // Редактируемая строка пути — можно вставить из буфера обмена (Ctrl+V).
+    static std::string shown;
+    static char pathbuf[1024];
+    if (shown != cwd.string()) {
+        shown = cwd.string();
+        std::snprintf(pathbuf, sizeof(pathbuf), "%s", shown.c_str());
+    }
+    ImGui::PushItemWidth(-90);
+    bool go = ImGui::InputText("##path", pathbuf, sizeof(pathbuf), ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::PopItemWidth();
+    ImGui::SameLine();
+    if (ImGui::Button("Перейти")) go = true;
+    if (go) {
+        std::error_code ec;
+        std::filesystem::path p(normalizePath(pathbuf));
+        if (std::filesystem::is_directory(p, ec)) {
+            cwd = p;
+        } else if (std::filesystem::is_regular_file(p, ec)) {
+            selected = p.string();
+            ImGui::CloseCurrentPopup();
+        }
+    }
     ImGui::Separator();
     ImGui::BeginChild("flist", ImVec2(0, -ImGui::GetFrameHeightWithSpacing() - 4), true);
 
@@ -115,13 +147,27 @@ bool drawChatWindow(AppContext* ctx, std::vector<ChatMessage>& log) {
     bool open = true;
     ImGui::Begin("Чат", &open);
 
-    ImGui::Text("скорость: сред %.0f / макс %.0f бит/с",
-                ctx->stats.rx_avg_bps.load(), ctx->stats.rx_max_bps.load());
+    // Скорость: только максимальная (обнуляется при перезапуске радио).
+    ImGui::Text("макс. скорость: %.0f бит/с", ctx->stats.rx_max_bps.load());
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Копировать всё")) {
+        std::string all;
+        for (const auto& m : log) {
+            const char* who = m.origin == ChatMessage::Origin::Local ? "вы"
+                            : m.origin == ChatMessage::Origin::Remote ? m.author.c_str() : "*";
+            all += "[" + std::string(who) + "] " + m.text + "\n";
+        }
+        ImGui::SetClipboardText(all.c_str());
+    }
     ImGui::Separator();
 
-    const float footer = ImGui::GetFrameHeightWithSpacing() * 2.0f + 6.0f;
-    ImGui::BeginChild("scroll", ImVec2(0, -footer), true, ImGuiWindowFlags_HorizontalScrollbar);
-    for (const auto& m : log) {
+    const ImGuiStyle& st = ImGui::GetStyle();
+    const float footer = ImGui::GetFrameHeightWithSpacing()
+                       + ImGui::GetTextLineHeight() * 3.0f + st.FramePadding.y * 2.0f
+                       + st.ItemSpacing.y * 2.0f + 8.0f;
+    ImGui::BeginChild("scroll", ImVec2(0, -footer), true); // без гориз. скролла -> перенос
+    for (int i = 0; i < static_cast<int>(log.size()); ++i) {
+        const auto& m = log[i];
         ImVec4 color;
         const char* tag;
         switch (m.origin) {
@@ -129,6 +175,8 @@ bool drawChatWindow(AppContext* ctx, std::vector<ChatMessage>& log) {
             case ChatMessage::Origin::Remote: color = ImVec4(0.70f, 1.0f, 0.70f, 1.0f); tag = m.author.c_str(); break;
             default:                          color = ImVec4(0.70f, 0.70f, 0.70f, 1.0f); tag = "*"; break;
         }
+        ImGui::PushID(i);
+        ImGui::BeginGroup();
         ImGui::TextColored(color, "[%s]", tag);
         ImGui::SameLine();
         ImGui::TextWrapped("%s", m.text.c_str());
@@ -138,6 +186,15 @@ bool drawChatWindow(AppContext* ctx, std::vector<ChatMessage>& log) {
             else if (m.acked) ImGui::TextColored(ImVec4(0.5f, 1.0f, 0.5f, 1.0f), " \xE2\x9C\x93");
             else              ImGui::TextDisabled(" ...");
         }
+        ImGui::EndGroup();
+        if (ImGui::BeginPopupContextItem("mctx")) {
+            if (ImGui::MenuItem("Копировать")) {
+                std::string t = "[" + std::string(tag) + "] " + m.text;
+                ImGui::SetClipboardText(t.c_str());
+            }
+            ImGui::EndPopup();
+        }
+        ImGui::PopID();
     }
     if (ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 1.0f) ImGui::SetScrollHereY(1.0f);
     ImGui::EndChild();
@@ -194,11 +251,14 @@ bool drawChatWindow(AppContext* ctx, std::vector<ChatMessage>& log) {
 
     drawFileBrowser(fb_cwd, selected_file);
 
-    // --- строка ввода + Отправить (текст и/или выбранный файл) ---
+    // --- многострочный ввод (перенос строк) + Отправить ---
+    // Enter — отправка, Ctrl+Enter — перенос строки.
     if (focus_input) { ImGui::SetKeyboardFocusHere(); focus_input = false; }
-    ImGui::PushItemWidth(-(btnW + spacing));
-    bool enter = ImGui::InputText("##input", input, sizeof(input), ImGuiInputTextFlags_EnterReturnsTrue);
-    ImGui::PopItemWidth();
+    ImVec2 inSize(-(btnW + spacing), ImGui::GetTextLineHeight() * 3.0f + st.FramePadding.y * 2.0f);
+    bool enter = ImGui::InputTextMultiline("##input", input, sizeof(input), inSize,
+                                           ImGuiInputTextFlags_EnterReturnsTrue |
+                                           ImGuiInputTextFlags_CtrlEnterForNewLine |
+                                           ImGuiInputTextFlags_WordWrap);
     ImGui::SameLine();
     bool clickSend = ImGui::Button("Отправить", ImVec2(btnW, 0));
 
@@ -288,6 +348,11 @@ void drawSettingsWindow(AppContext* ctx, RadioController* radio, bool* show_chat
         // дБ: шаг 1 (целое), но ввод до сотых.
         ImGui::InputDouble("TX gain, дБ", &c.rf.tx_gain_db, 1.0, 5.0, "%g");
         ImGui::InputDouble("RX gain, дБ", &c.rf.rx_gain_db, 1.0, 5.0, "%g");
+        // Внутренний loopback Pluto — для теста на одном устройстве без кабеля.
+        static const char* lbItems[] = {"выкл", "цифровой TX→RX", "RF (аналог)"};
+        int lb = (c.rf.pluto_loopback >= 0 && c.rf.pluto_loopback <= 2) ? c.rf.pluto_loopback : 0;
+        if (enumCombo("Внутр. loopback (Pluto)", &lb, lbItems, 3)) c.rf.pluto_loopback = lb;
+        ImGui::TextDisabled("loopback применяется при запуске/«Применить»");
     }
 
     if (ImGui::CollapsingHeader("OFDM")) {
@@ -372,6 +437,23 @@ void drawStatusWindow(AppContext* ctx) {
     ImGui::Begin("Статус");
 
     ImGui::Text("Линк: %s", ctx->stats.link_up.load() ? "активен" : "выключен");
+
+    // --- проверка работы SDR/потока приёма ---
+    bool streaming = ctx->stats.rx_streaming.load();
+    double sps = ctx->stats.rx_sps.load();
+    double lvl = ctx->stats.rx_level_db.load();
+    if (!ctx->stats.link_up.load()) {
+        ImGui::TextDisabled("SDR: радио не запущено");
+    } else if (streaming) {
+        ImGui::TextColored(ImVec4(0.5f, 1.0f, 0.5f, 1.0f), "SDR: поток активен");
+        ImGui::Text("  RX: %.2f Мотсч/с, уровень %.1f дБFS", sps / 1e6, lvl);
+        if (lvl < -60.0)
+            ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "  низкий уровень — нет сигнала?");
+    } else {
+        ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "SDR: нет данных от устройства");
+    }
+
+    ImGui::Separator();
     ImGui::Text("Кадров TX: %llu  |  RX: %llu",
                 (unsigned long long)ctx->stats.frames_tx.load(),
                 (unsigned long long)ctx->stats.frames_rx.load());
@@ -408,36 +490,48 @@ void drawSpectrumWindow(AppContext* ctx) {
         for (int i = 0; i < 4; ++i) if (fftVals[i] == curFft) { idx = i; break; }
         if (enumCombo("Размер FFT", &idx, fftItems, 4)) ctx->spectrum.fft_size = fftVals[idx];
 
+        // Скорость прокрутки водопада (строк в секунду).
         int interval = ctx->spectrum.interval_ms.load();
         int fps = interval > 0 ? std::clamp(1000 / interval, 1, 60) : 60;
         if (ImGui::SliderInt("Скорость прокрутки", &fps, 1, 60, "%d стр/с"))
             ctx->spectrum.interval_ms = 1000 / std::max(1, fps);
 
+        // Чувствительность = диапазон дБ цветовой шкалы (строки нормированы: пик = 0).
+        float dmin = ctx->spectrum.db_min.load();
+        float dmax = ctx->spectrum.db_max.load();
+        if (ImGui::DragFloatRange2("Чувствительность, дБ", &dmin, &dmax, 1.0f,
+                                   -180.0f, 10.0f, "мин %.0f", "макс %.0f")) {
+            ctx->spectrum.db_min = dmin;
+            ctx->spectrum.db_max = dmax;
+        }
+
         bool paused = ctx->spectrum.paused.load();
         if (ImGui::Checkbox("Пауза", &paused)) ctx->spectrum.paused = paused;
-
-        ctx->spectrum.enabled = true;
+        ImGui::SameLine();
+        ImGui::TextDisabled(ctx->stats.link_up.load() ? "(радио работает)" : "(радио выключено)");
 
 #ifdef SDR_HAVE_IMPLOT
         std::vector<float> wf, last;
         int bins = 0, rows = 0;
         ctx->spectrum.snapshot(wf, last, bins, rows);
+        // Палитра «радуга»: слабые — синие, сильные — красные.
+        ImPlot::PushColormap(ImPlotColormap_Jet);
         if (bins > 0 &&
             ImPlot::BeginPlot("##waterfall", ImVec2(-1, -1),
                               ImPlotFlags_NoLegend | ImPlotFlags_NoMouseText)) {
             ImPlot::SetupAxes("частота", "время",
                               ImPlotAxisFlags_NoDecorations, ImPlotAxisFlags_NoDecorations);
-            ImPlot::PlotHeatmap("##wf", wf.data(), rows, bins, 0.0, 0.0, nullptr,
-                                ImPlotPoint(0, 0), ImPlotPoint(1, 1));
+            ImPlot::PlotHeatmap("##wf", wf.data(), rows, bins,
+                                ctx->spectrum.db_min.load(), ctx->spectrum.db_max.load(),
+                                nullptr, ImPlotPoint(0, 0), ImPlotPoint(1, 1));
             ImPlot::EndPlot();
         } else if (bins == 0) {
             ImGui::TextDisabled("Нет данных (запустите радио и приём).");
         }
+        ImPlot::PopColormap();
 #else
         ImGui::TextDisabled("Спектрограмма недоступна (собрано без ImPlot).");
 #endif
-    } else {
-        ctx->spectrum.enabled = false;
     }
     ImGui::End();
 }
@@ -469,19 +563,11 @@ void runGui(AppContext* ctx, RadioController* radio) {
         return;
     }
 
-    const char* glsl_version = "#version 130";
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, 0);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
-    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
-    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
-
-    SDL_WindowFlags flags = (SDL_WindowFlags)(SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE |
-                                              SDL_WINDOW_ALLOW_HIGHDPI);
+    // Окно ~на 20% больше прежнего (1280x800 -> 1536x960).
+    SDL_WindowFlags flags = (SDL_WindowFlags)(SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
     SDL_Window* window = SDL_CreateWindow("SDR Transceiver",
                                           SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                                          1280, 800, flags);
+                                          1536, 960, flags);
     if (!window) {
         std::fprintf(stderr, "SDL_CreateWindow error: %s\n", SDL_GetError());
         SDL_Quit();
@@ -489,9 +575,19 @@ void runGui(AppContext* ctx, RadioController* radio) {
         return;
     }
 
-    SDL_GLContext gl_context = SDL_GL_CreateContext(window);
-    SDL_GL_MakeCurrent(window, gl_context);
-    SDL_GL_SetSwapInterval(1);
+    // SDL_Renderer с вертикальной синхронизацией — кадры ограничены частотой
+    // монитора (≈60 fps), CPU не загружается на 100% (в отличие от GL под WSLg).
+    SDL_Renderer* renderer = SDL_CreateRenderer(
+        window, -1, SDL_RENDERER_PRESENTVSYNC | SDL_RENDERER_ACCELERATED);
+    if (!renderer)
+        renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_PRESENTVSYNC);
+    if (!renderer) {
+        std::fprintf(stderr, "SDL_CreateRenderer error: %s\n", SDL_GetError());
+        SDL_DestroyWindow(window);
+        SDL_Quit();
+        ctx->running = false;
+        return;
+    }
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -499,6 +595,7 @@ void runGui(AppContext* ctx, RadioController* radio) {
     ImPlot::CreateContext();
 #endif
     ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = "sdr_ui.ini"; // отдельный layout от spectrum_probe
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
     ImGui::StyleColorsDark();
@@ -516,12 +613,12 @@ void runGui(AppContext* ctx, RadioController* radio) {
             if (io.Fonts->AddFontFromFileTTF(path, 17.0f, nullptr, ranges) != nullptr) break;
     }
 
-    ImGui_ImplSDL2_InitForOpenGL(window, gl_context);
-    ImGui_ImplOpenGL3_Init(glsl_version);
+    ImGui_ImplSDL2_InitForSDLRenderer(window, renderer);
+    ImGui_ImplSDLRenderer2_Init(renderer);
 
     std::vector<ChatMessage> chat_log;
     bool show_chat = false;
-    bool layout_built = std::filesystem::exists("imgui.ini"); // не перестраивать, если есть сохранённая раскладка
+    bool layout_built = std::filesystem::exists("sdr_ui.ini"); // не перестраивать, если есть сохранённая раскладка
 
     while (ctx->running.load()) {
         SDL_Event event;
@@ -534,7 +631,7 @@ void runGui(AppContext* ctx, RadioController* radio) {
                 ctx->running = false;
         }
 
-        ImGui_ImplOpenGL3_NewFrame();
+        ImGui_ImplSDLRenderer2_NewFrame();
         ImGui_ImplSDL2_NewFrame();
         ImGui::NewFrame();
 
@@ -555,21 +652,21 @@ void runGui(AppContext* ctx, RadioController* radio) {
         }
 
         ImGui::Render();
-        glViewport(0, 0, (int)io.DisplaySize.x, (int)io.DisplaySize.y);
-        glClearColor(0.08f, 0.09f, 0.10f, 1.0f);
-        glClear(GL_COLOR_BUFFER_BIT);
-        ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
-        SDL_GL_SwapWindow(window);
+        SDL_RenderSetScale(renderer, io.DisplayFramebufferScale.x, io.DisplayFramebufferScale.y);
+        SDL_SetRenderDrawColor(renderer, 20, 23, 26, 255);
+        SDL_RenderClear(renderer);
+        ImGui_ImplSDLRenderer2_RenderDrawData(ImGui::GetDrawData(), renderer);
+        SDL_RenderPresent(renderer);
     }
 
-    ImGui_ImplOpenGL3_Shutdown();
+    ImGui_ImplSDLRenderer2_Shutdown();
     ImGui_ImplSDL2_Shutdown();
 #ifdef SDR_HAVE_IMPLOT
     ImPlot::DestroyContext();
 #endif
     ImGui::DestroyContext();
 
-    SDL_GL_DeleteContext(gl_context);
+    SDL_DestroyRenderer(renderer);
     SDL_DestroyWindow(window);
     SDL_Quit();
 

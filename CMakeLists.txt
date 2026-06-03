@@ -40,7 +40,7 @@ add_library(imgui STATIC
     ${THIRD_PARTY_DIR}/imgui/imgui_tables.cpp
     ${THIRD_PARTY_DIR}/imgui/imgui_widgets.cpp
     ${THIRD_PARTY_DIR}/imgui/backends/imgui_impl_sdl2.cpp
-    ${THIRD_PARTY_DIR}/imgui/backends/imgui_impl_opengl3.cpp
+    ${THIRD_PARTY_DIR}/imgui/backends/imgui_impl_sdlrenderer2.cpp
 )
 target_include_directories(imgui PUBLIC
     ${THIRD_PARTY_DIR}/imgui
@@ -100,3 +100,27 @@ endif()
 
 # Копируем конфиг рядом с бинарником, чтобы запуск из build/ находил его.
 file(COPY ${PROJECT_SOURCE_DIR}/config DESTINATION ${CMAKE_BINARY_DIR})
+
+# ---- Диагностический инструмент: spectrum_probe ---------------------------
+# Минимальное приложение: настройки SDR + только спектр (линия + водопад).
+# Требует ImPlot. Полезно проверить, что Pluto принимает в принципе.
+if(WITH_IMPLOT)
+    add_executable(spectrum_probe
+        tools/spectrum_probe/main.cpp
+        ${SRC_DIR}/transport/pluto_io.cpp
+        ${SRC_DIR}/core/runtime_config.cpp
+        ${SRC_DIR}/core/ini.cpp
+        ${PROJECT_SOURCE_DIR}/lib/dsp/fft.cpp
+    )
+    target_include_directories(spectrum_probe PRIVATE ${INCLUDE_DIR} ${PROJECT_SOURCE_DIR}/lib)
+    target_compile_definitions(spectrum_probe PRIVATE SDR_HAVE_IMPLOT=1)
+    target_link_libraries(spectrum_probe PRIVATE imgui implot ${SDL2_LIBRARIES})
+    if(SoapySDR_FOUND)
+        target_compile_definitions(spectrum_probe PRIVATE SDR_HAVE_SOAPY=1)
+        target_link_libraries(spectrum_probe PRIVATE ${SoapySDR_LIBRARIES})
+        target_include_directories(spectrum_probe PRIVATE ${SoapySDR_INCLUDE_DIRS})
+    endif()
+    if(OpenMP_CXX_FOUND)
+        target_link_libraries(spectrum_probe PRIVATE OpenMP::OpenMP_CXX)
+    endif()
+endif()

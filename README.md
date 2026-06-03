@@ -70,11 +70,29 @@ SoapySDR и FFTW3 подключаются автоматически, если 
 `transport=loopback` + `phy=null|ofdm` — одиночная петля (сообщение возвращается
 себе же эхом) для проверки конвейера без второго экземпляра.
 
+### Реальный эфир на ADALM-Pluto+ (этап 4)
+
+Подключение Pluto к WSL:
+- **По USB**: в Windows-PowerShell (админ) проброс через usbipd:
+  `winget install usbipd`, затем `usbipd list`, `usbipd bind --busid X-Y`,
+  `usbipd attach --wsl --busid X-Y`. Проверка в WSL: `iio_info -s` и `SoapySDRUtil --find`.
+- **По IP** (проще): Pluto как сетевое устройство — uri `ip:192.168.2.1`.
+
+Запуск (одна Pluto+, петля TX→RX по эфиру/кабелю, TX и RX на одной частоте):
+```bash
+./build/sdr transport=pluto phy=ofdm rf.pluto_uri=ip:192.168.2.1 \
+  rf.tx_freq_hz=2400000000 rf.rx_freq_hz=2400000000 chat.nickname=me
+```
+Два ПК с двумя Pluto: у каждого `rf.tx_freq_hz`=частота передачи, `rf.rx_freq_hz`=
+частота приёма соседа (зеркально). Частоту/полосу/усиление можно менять в GUI.
+Драйвер `plutosdr` должен быть в `SoapySDRUtil --find` (ставится из сабмодуля
+`thirdparty/SoapyPlutoSDR`).
+
 ## Статус (этапы)
 
 - [x] Этап 1 — каркас: RuntimeConfig+INI, GUI, `IPhy`/`ISampleIO`, LoopbackIO, NullPhy
 - [x] Этап 2 — порт OFDM в `lib/` (fft, qam, PSS/SSS/пилоты, ofdm mod/demod, freq sync) под `OfdmParams`; `OfdmPhy` + `SlotFramer` (длина+CRC32). Round-trip BER=0 на loopback @128/QPSK
 - [x] Этап 3 — MAC+ARQ (seq/ACK/ретрансмит/дедуп), шифрование (XOR + AES-128-CTR, без внешних либ, AES сверен с FIPS-197), `UdpIO` (диалог двух экземпляров без эфира), спектрограмма-водопад (ImPlot) + скорость в окне чата. Сквозной тест UDP+OFDM+MAC+AES+ARQ — PASS
-- [ ] Этап 4 — PlutoIO (SoapySDR) + timestamped TDD на одной Pluto+
+- [x] Этап 4 — `PlutoIO` (SoapySDR, полный дуплекс TX/RX через поток-насос, CS16, OFDM-масштаб 2^14 пишется напрямую в int16). Графа ошибок проверена (нет устройства → понятное сообщение, без падения). Требует подключённой Pluto+ для эфирного теста.
 - [ ] Этап 5 — LoRa (CSS)
 - [ ] Этап 6 — SC-OFDM и MIMO 2x2

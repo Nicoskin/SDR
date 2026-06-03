@@ -4,6 +4,7 @@
 #include "core/types.h"
 
 #include <memory>
+#include <string>
 
 namespace sdr {
 
@@ -26,6 +27,15 @@ public:
     virtual int receive(SampleVec& out, int max_samples, int timeout_ms) = 0;
 
     virtual const char* name() const = 0;
+
+    // Текст последней ошибки (для диагностики, напр. неподключённый Pluto).
+    virtual std::string lastError() const { return {}; }
+
+    // Сводка по устройству после open() (фактические Fs/частоты и т.п.). "" если нет.
+    virtual std::string info() const { return {}; }
+
+    // Живое изменение усилений RX/TX (дБ) без перезапуска. По умолчанию no-op.
+    virtual void setGains(double rx_gain_db, double tx_gain_db) { (void)rx_gain_db; (void)tx_gain_db; }
 };
 
 // Фабрика транспорта по конфигу. Бросает std::runtime_error для нереализованных.

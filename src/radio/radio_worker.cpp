@@ -34,12 +34,45 @@ CipherKind cipherKindOf(CryptoType t) {
     return CipherKind::None;
 }
 
-// Непрерывная прокрутка спектра в реальном времени: строка добавляется каждые
-// interval_ms независимо от прихода пакетов. Если свежих отсчётов нет — рисуем
-// шумовой пол (водопад продолжает «лететь»).
-void pushSpectrum(AppContext* ctx, const SampleVec& recent, bool stale) {
+// Спектр одного окна в dBFS (абсолютно, относительно полной шкалы int16), fftshift.
+std::vector<float> rowDb(const SampleVec& s, int start, int N) {
+    std::vector<std::complex<double>> win(N, {0.0, 0.0});
+    for (int i = 0; i < N; ++i) {
+        int idx = start + i;
+        if (idx >= 0 && idx < static_cast<int>(s.size()))
+            win[i] = std::complex<double>(s[idx].real(), s[idx].imag());
+    }
+    auto spec = fftshift(fft(win));
+    std::vector<float> db(N, -200.0f);
+    for (int i = 0; i < N && i < static_cast<int>(spec.size()); ++i)
+        db[i] = static_cast<float>(20.0 * std::log10(std::abs(spec[i]) / N / 32768.0 + 1e-12));
+    return db;
+}
+
+// Живой спектр с MAX-HOLD: FFT всех окон блока, удержание максимума по бинам;
+// раз в interval_ms нормируем к пику и выталкиваем одну строку. Так короткие
+// бурсты (WiFi, наш OFDM-пакет) не теряются между тиками, а CPU/водопад не флудят
+// (тяжёлые — только пуши, а их по-прежнему ~interval).
+void pushSpectrumLive(AppContext* ctx, const SampleVec& rx) {
     auto& sb = ctx->spectrum;
-    if (!sb.enabled.load() || sb.paused.load()) return;
+    if (!sb.enabled.load() || sb.paused.load() || rx.empty()) return;
+    int N = sb.fft_size.load();
+    if (N < 32) N = 32;
+
+    static std::vector<float> hold;
+    static int hold_n = 0;
+    if (hold_n != N) { hold.assign(N, -200.0f); hold_n = N; }
+
+    bool any = false;
+    for (int start = 0; start + N <= static_cast<int>(rx.size()); start += N) {
+        auto db = rowDb(rx, start, N);
+        for (int i = 0; i < N; ++i) hold[i] = std::max(hold[i], db[i]);
+        any = true;
+    }
+    if (!any) { // блок короче N
+        auto db = rowDb(rx, 0, N);
+        for (int i = 0; i < N; ++i) hold[i] = std::max(hold[i], db[i]);
+    }
 
     using namespace std::chrono;
     static steady_clock::time_point last = steady_clock::now() - seconds(1);
@@ -47,22 +80,25 @@ void pushSpectrum(AppContext* ctx, const SampleVec& recent, bool stale) {
     if (duration_cast<milliseconds>(now - last).count() < sb.interval_ms.load()) return;
     last = now;
 
+    // Выталкиваем удержанный максимум в АБСОЛЮТНЫХ dBFS (без нормировки) — так
+    // цветовая шкала Jet работает корректно: слабое (низкий dBFS) синее, сильное красное.
+    sb.push(hold);
+    std::fill(hold.begin(), hold.end(), -200.0f); // сброс удержания
+}
+
+// Медленная прокрутка шумового пола в простое (водопад «жив» без сигнала).
+void pushSpectrumIdle(AppContext* ctx) {
+    auto& sb = ctx->spectrum;
+    if (!sb.enabled.load() || sb.paused.load()) return;
+    using namespace std::chrono;
+    static steady_clock::time_point last = steady_clock::now() - seconds(1);
+    auto now = steady_clock::now();
+    if (duration_cast<milliseconds>(now - last).count() < sb.interval_ms.load()) return;
+    last = now;
     int N = sb.fft_size.load();
     if (N < 32) N = 32;
-    std::vector<float> db(N, -120.0f);
-
-    if (!stale && !recent.empty()) {
-        std::vector<std::complex<double>> win(N, {0.0, 0.0});
-        int avail = std::min(N, static_cast<int>(recent.size()));
-        int start = static_cast<int>(recent.size()) - avail;
-        for (int i = 0; i < avail; ++i)
-            win[i] = std::complex<double>(recent[start + i].real(), recent[start + i].imag());
-        auto spec = fftshift(fft(win));
-        for (int i = 0; i < N && i < static_cast<int>(spec.size()); ++i)
-            db[i] = static_cast<float>(20.0 * std::log10(std::abs(spec[i]) / N + 1e-9));
-    } else {
-        for (auto& v : db) v = -110.0f + static_cast<float>(std::rand() % 5);
-    }
+    std::vector<float> db(N);
+    for (auto& v : db) v = -45.0f + static_cast<float>(std::rand() % 6); // нормир. шкала
     sb.push(db);
 }
 
@@ -112,41 +148,85 @@ void runRadio(AppContext* ctx) {
         return;
     }
     if (!io->open()) {
-        pushSystem(ctx, "Не удалось открыть транспорт");
+        std::string e = io->lastError();
+        pushSystem(ctx, "Не удалось открыть транспорт" + (e.empty() ? "" : ": " + e));
         return;
     }
 
     MacLayer mac(cipherKindOf(cfg.crypto.type), cfg.crypto.key, cfg.chat.arq,
                  cfg.chat.ack_timeout_ms, cfg.chat.max_retries);
 
+    // Сброс скоростных метрик при (пере)запуске радио.
+    ctx->stats.rx_throughput_bps = 0.0;
+    ctx->stats.rx_avg_bps = 0.0;
+    ctx->stats.rx_max_bps = 0.0;
+    ctx->stats.rx_streaming = false;
+    ctx->stats.rx_level_db = -120.0;
+    ctx->stats.rx_sps = 0.0;
+    ctx->spectrum.enabled = true; // спектр активен, пока работает радио
+
     pushSystem(ctx, std::string("Радио запущено: transport=") + io->name() +
                         ", phy=" + phy->name() +
                         ", шифр=" + toString(cfg.crypto.type) +
                         (cfg.chat.arq ? ", ARQ вкл" : ", ARQ выкл"));
+    {
+        std::string devinfo = io->info();
+        if (!devinfo.empty()) pushSystem(ctx, devinfo);
+    }
     ctx->stats.link_up = true;
 
+    // Для Pluto короткий одиночный бурст приёмник не успевает поймать. Как в
+    // рабочем pluto-chat (tx_cyclic_buffer) — повторяем бурст, заполняя ~65 мс
+    // непрерывной передачи, чтобы приёмник поймал хотя бы одну копию (ARQ добьёт).
+    const bool is_pluto = std::string(io->name()) == "pluto";
     auto sendFrame = [&](const Bytes& frame) {
         SampleVec tx = phy->modulate(frame);
+        if (is_pluto && !tx.empty()) {
+            const size_t target = 262144; // ~65 мс при 4 МГц
+            SampleVec rep;
+            rep.reserve(target + tx.size());
+            while (rep.size() < target) rep.insert(rep.end(), tx.begin(), tx.end());
+            tx.swap(rep);
+        }
         io->transmit(tx);
         ctx->stats.frames_tx.fetch_add(1);
     };
 
     const int rx_chunk = 8192;
     SampleVec rx;
-    SampleVec recent; // последние отсчёты для спектра
     auto last_rx = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+
+    // Для непрерывного приёма (Pluto) включаем энергетический гейт: полный
+    // OFDM-демодулятор запускается только когда энергия блока заметно выше
+    // оценки шумового пола — иначе демод гоняется по шуму и грузит CPU на 100%.
+    const bool gate = is_pluto;
+    double noise_floor = -1.0;
+    int demod_hangover = 0; // дотягиваем демод несколько блоков после бурста
 
     auto window_start = std::chrono::steady_clock::now();
     auto t_start = window_start;
     uint64_t bits_in_window = 0;
     uint64_t total_rx_bits = 0;
+    uint64_t samples_in_window = 0;
 
     while (ctx->running.load() && ctx->radio_run.load()) {
         long long now = nowMs();
 
+        // 0. Живое применение усилений и роли из конфига (без перезапуска радио).
+        Role role_now;
+        {
+            std::lock_guard<std::mutex> lk(ctx->config_mutex);
+            io->setGains(ctx->config.rf.rx_gain_db, ctx->config.rf.tx_gain_db);
+            role_now = ctx->config.role;
+        }
+        // role влияет ТОЛЬКО на отправку своих сообщений; приём/спектр/ACK всегда
+        // работают, поэтому переключение роли не ломает спектр и обратимо.
+        bool can_tx = (role_now != Role::Rx);
+
         // 1. Передача исходящих сообщений (через MAC -> кадры PHY).
         while (auto msg = ctx->tx_messages.tryPop()) {
-            for (const auto& frame : mac.send(*msg, now)) sendFrame(frame);
+            if (can_tx)
+                for (const auto& frame : mac.send(*msg, now)) sendFrame(frame);
         }
 
         // 2. Приём. Когда спектр включён — короткий таймаут, чтобы водопад
@@ -154,31 +234,62 @@ void runRadio(AppContext* ctx) {
         int rx_timeout = ctx->spectrum.enabled.load() ? 20 : 100;
         int n = io->receive(rx, rx_chunk, rx_timeout);
         if (n > 0) {
-            int keep = std::min(static_cast<int>(rx.size()), 1024);
-            recent.assign(rx.end() - keep, rx.end());
+            pushSpectrumLive(ctx, rx); // живой спектр (throttled), без флуда
             last_rx = std::chrono::steady_clock::now();
-            auto frames = phy->demodulate(rx);
-            if (!frames.empty()) ctx->stats.snr_db = phy->lastSnrDb();
-            for (const auto& f : frames) {
-                auto out = mac.onFrame(f, now);
-                for (const auto& ackFrame : out.send) sendFrame(ackFrame);
-                for (auto& m : out.deliver) {
-                    if (!m.ack_notice) {
-                        ctx->stats.frames_rx.fetch_add(1);
-                        bits_in_window += static_cast<uint64_t>(f.size()) * 8;
-                        total_rx_bits += static_cast<uint64_t>(f.size()) * 8;
-                        if (m.is_file) saveIncomingFile(m);
+
+            // Диагностика SDR: уровень RX (RMS) и темп отсчётов.
+            double pw = 0.0;
+            for (int i = 0; i < n; ++i)
+                pw += static_cast<double>(rx[i].real()) * rx[i].real() +
+                      static_cast<double>(rx[i].imag()) * rx[i].imag();
+            double rms = std::sqrt(pw / std::max(1, n));
+            ctx->stats.rx_level_db = 20.0 * std::log10(rms / 32768.0 + 1e-9);
+            ctx->stats.rx_streaming = true;
+            samples_in_window += static_cast<uint64_t>(n);
+
+            // Энергетический гейт (только для непрерывного приёма).
+            double meanpw = pw / std::max(1, n);
+            bool active = true;
+            if (gate) {
+                if (noise_floor < 0) noise_floor = meanpw;
+                active = meanpw > noise_floor * 8.0 + 1.0;
+                noise_floor = (active ? 0.999 : 0.95) * noise_floor +
+                              (active ? 0.001 : 0.05) * meanpw;
+            }
+
+            if (active) demod_hangover = 4;
+            bool do_demod = active || demod_hangover > 0;
+            if (!active && demod_hangover > 0) --demod_hangover;
+
+            if (do_demod) {
+                auto frames = phy->demodulate(rx);
+                if (!frames.empty()) ctx->stats.snr_db = phy->lastSnrDb();
+                for (const auto& f : frames) {
+                    auto out = mac.onFrame(f, now);
+                    for (const auto& ackFrame : out.send) sendFrame(ackFrame);
+                    for (auto& m : out.deliver) {
+                        if (!m.ack_notice) {
+                            ctx->stats.frames_rx.fetch_add(1);
+                            bits_in_window += static_cast<uint64_t>(f.size()) * 8;
+                            total_rx_bits += static_cast<uint64_t>(f.size()) * 8;
+                            if (m.is_file) saveIncomingFile(m);
+                        }
+                        ctx->rx_messages.push(std::move(m));
                     }
-                    ctx->rx_messages.push(std::move(m));
                 }
             }
         }
 
-        // 2b. Непрерывная прокрутка спектра.
+        // 2b. В простое (нет сигнала) — медленная прокрутка шумового пола.
         {
-            bool stale = std::chrono::duration_cast<std::chrono::milliseconds>(
-                             std::chrono::steady_clock::now() - last_rx).count() > 400;
-            pushSpectrum(ctx, recent, stale);
+            auto idle_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - last_rx).count();
+            if (idle_ms > 200) pushSpectrumIdle(ctx);
+            if (idle_ms > 1000) {            // транспорт перестал отдавать данные
+                ctx->stats.rx_streaming = false;
+                ctx->stats.rx_level_db = -120.0;
+                ctx->stats.rx_sps = 0.0;
+            }
         }
 
         // 3. ARQ-ретрансмиты по таймауту.
@@ -201,12 +312,15 @@ void runRadio(AppContext* ctx) {
             if (cur > ctx->stats.rx_max_bps.load()) ctx->stats.rx_max_bps = cur;
             double total_elapsed = std::chrono::duration<double>(now_tp - t_start).count();
             ctx->stats.rx_avg_bps = total_elapsed > 0 ? total_rx_bits / total_elapsed : 0.0;
+            ctx->stats.rx_sps = samples_in_window / elapsed;
             bits_in_window = 0;
+            samples_in_window = 0;
             window_start = now_tp;
         }
     }
 
     ctx->stats.link_up = false;
+    ctx->spectrum.enabled = false;
     io->close();
 }
 

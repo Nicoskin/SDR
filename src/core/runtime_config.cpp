@@ -161,6 +161,8 @@ RuntimeConfig RuntimeConfig::fromFile(const std::string& path) {
     c.rf.rx_gain_db     = ini.getDouble("rf", "rx_gain_db", c.rf.rx_gain_db);
     c.rf.buffer_size    = ini.getInt("rf", "buffer_size", c.rf.buffer_size);
     c.rf.pluto_uri      = ini.getString("rf", "pluto_uri", c.rf.pluto_uri);
+    c.rf.pluto_loopback = ini.getInt("rf", "pluto_loopback", c.rf.pluto_loopback);
+    c.rf.pluto_timestamp_every = ini.getInt("rf", "pluto_timestamp_every", c.rf.pluto_timestamp_every);
 
     c.ofdm.n_fft   = ini.getInt("ofdm", "n_fft", c.ofdm.n_fft);
     c.ofdm.cp_len  = ini.getInt("ofdm", "cp_len", c.ofdm.cp_len);
@@ -204,6 +206,8 @@ bool RuntimeConfig::toFile(const std::string& path) const {
     ini.set("rf", "rx_gain_db", std::to_string(rf.rx_gain_db));
     ini.set("rf", "buffer_size", std::to_string(rf.buffer_size));
     ini.set("rf", "pluto_uri", rf.pluto_uri);
+    ini.set("rf", "pluto_loopback", std::to_string(rf.pluto_loopback));
+    ini.set("rf", "pluto_timestamp_every", std::to_string(rf.pluto_timestamp_every));
 
     ini.set("ofdm", "n_fft", std::to_string(ofdm.n_fft));
     ini.set("ofdm", "cp_len", std::to_string(ofdm.cp_len));
@@ -240,6 +244,8 @@ void RuntimeConfig::applyArgs(int argc, char** argv) {
         else if (key == "transport")    transport = transportFromString(val, transport);
         else if (key == "modulation")   mod = modFromString(val, mod);
         else if (key == "rf.pluto_uri") rf.pluto_uri = val;
+        else if (key == "rf.pluto_loopback") rf.pluto_loopback = std::stoi(val);
+        else if (key == "rf.pluto_timestamp_every") rf.pluto_timestamp_every = std::stoi(val);
         else if (key == "rf.tx_freq_hz")     rf.tx_freq_hz = std::stod(val);
         else if (key == "rf.rx_freq_hz")     rf.rx_freq_hz = std::stod(val);
         else if (key == "rf.sample_rate_hz") rf.sample_rate_hz = std::stod(val);

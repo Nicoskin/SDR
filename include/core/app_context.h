@@ -50,6 +50,11 @@ struct LinkStats {
     std::atomic<double>   snr_db{0.0};
     std::atomic<bool>     link_up{false};
 
+    // Диагностика SDR/потока приёма.
+    std::atomic<bool>     rx_streaming{false}; // транспорт реально отдаёт отсчёты
+    std::atomic<double>   rx_level_db{-120.0};  // уровень RX (RMS), дБ отн. полной шкалы
+    std::atomic<double>   rx_sps{0.0};          // отсчётов в секунду
+
     // ARQ
     std::atomic<uint64_t> acks{0};
     std::atomic<uint64_t> retransmits{0};
@@ -59,13 +64,15 @@ struct LinkStats {
 
 // Буфер спектрограммы (водопад). Заполняется потоком радио, читается UI.
 struct SpectrumBuffer {
-    std::atomic<bool> enabled{false};
-    std::atomic<int>  fft_size{256};   // размер FFT (бины спектра)
-    std::atomic<int>  interval_ms{50}; // период добавления строки (скорость прокрутки)
-    std::atomic<bool> paused{false};
+    std::atomic<bool>  enabled{false};
+    std::atomic<int>   fft_size{128};   // размер FFT (бины спектра)
+    std::atomic<int>   interval_ms{50}; // период строки в простое (без сигнала)
+    std::atomic<bool>  paused{false};
+    std::atomic<float> db_min{-50.0f};  // нижняя граница цветовой шкалы (чувствительность)
+    std::atomic<float> db_max{0.0f};    // верхняя граница (строки нормированы к пику = 0 дБ)
     mutable std::mutex mu;
     int bins = 0;
-    int rows = 96;                  // высота водопада (число строк истории)
+    int rows = 200;                 // высота водопада (число строк истории)
     std::vector<float> waterfall;   // rows*bins, строка 0 — новейшая (дБ)
     std::vector<float> latest;      // текущий спектр (дБ), длина bins
 

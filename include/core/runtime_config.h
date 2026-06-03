@@ -25,6 +25,8 @@ struct RfConfig {
     double rx_gain_db     = 35.0;
     int    buffer_size    = 3840;    // отсчётов в буфере (по умолчанию как LTE 1 субкадр @ 3.84 МГц)
     std::string pluto_uri = "ip:192.168.2.1"; // usb:x.x.x | ip:pluto.local
+    int    pluto_loopback = 0;       // AD9361 loopback: 0=выкл, 1=цифровой TX->RX, 2=RF (тест без кабеля)
+    int    pluto_timestamp_every = 0; // 0=выкл; >0 включает timestamp-режим прошивки (метки RX + планируемый TX)
 };
 
 // Параметры OFDM (замена config.h #define из OFDM_transceiver).
