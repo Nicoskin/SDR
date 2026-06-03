@@ -338,30 +338,41 @@ void drawSettingsWindow(AppContext* ctx, RadioController* radio, bool* show_chat
 
     // Все блоки свёрнуты, кроме «Чат».
     if (ImGui::CollapsingHeader("RF")) {
-        // МГц: шаг по умолчанию 1 МГц (целое), но ввод вплоть до 1 Гц.
+        // Частоты в МГц, частота дискретизации и полоса — в кГц.
         double mhz_tx = c.rf.tx_freq_hz / 1e6, mhz_rx = c.rf.rx_freq_hz / 1e6;
-        double sr = c.rf.sample_rate_hz / 1e6, bw = c.rf.bandwidth_hz / 1e6;
+        double srk = c.rf.sample_rate_hz / 1e3, bwk = c.rf.bandwidth_hz / 1e3;
         if (ImGui::InputDouble("TX freq, МГц", &mhz_tx, 1.0, 10.0, "%.9g")) c.rf.tx_freq_hz = mhz_tx * 1e6;
         if (ImGui::InputDouble("RX freq, МГц", &mhz_rx, 1.0, 10.0, "%.9g")) c.rf.rx_freq_hz = mhz_rx * 1e6;
-        if (ImGui::InputDouble("Sample rate, МГц", &sr, 1.0, 10.0, "%.9g")) c.rf.sample_rate_hz = sr * 1e6;
-        if (ImGui::InputDouble("Полоса, МГц", &bw, 1.0, 10.0, "%.9g")) c.rf.bandwidth_hz = bw * 1e6;
-        // дБ: шаг 1 (целое), но ввод до сотых.
-        ImGui::InputDouble("TX gain, дБ", &c.rf.tx_gain_db, 1.0, 5.0, "%g");
-        ImGui::InputDouble("RX gain, дБ", &c.rf.rx_gain_db, 1.0, 5.0, "%g");
+        if (ImGui::InputDouble("Sample rate, кГц", &srk, 10.0, 100.0, "%.9g")) c.rf.sample_rate_hz = srk * 1e3;
+        if (ImGui::InputDouble("Полоса, кГц", &bwk, 10.0, 100.0, "%.9g")) c.rf.bandwidth_hz = bwk * 1e3;
+        // Усиления ограничены диапазонами AD9361/Pluto: RX 0..73 дБ, TX −89..0 дБ.
+        if (ImGui::InputDouble("RX gain, дБ (0..73)", &c.rf.rx_gain_db, 1.0, 5.0, "%g"))
+            c.rf.rx_gain_db = std::clamp(c.rf.rx_gain_db, 0.0, 73.0);
+        if (ImGui::InputDouble("TX gain, дБ (−89..0)", &c.rf.tx_gain_db, 1.0, 5.0, "%g"))
+            c.rf.tx_gain_db = std::clamp(c.rf.tx_gain_db, -89.0, 0.0);
         // Внутренний loopback Pluto — для теста на одном устройстве без кабеля.
         static const char* lbItems[] = {"выкл", "цифровой TX→RX", "RF (аналог)"};
         int lb = (c.rf.pluto_loopback >= 0 && c.rf.pluto_loopback <= 2) ? c.rf.pluto_loopback : 0;
         if (enumCombo("Внутр. loopback (Pluto)", &lb, lbItems, 3)) c.rf.pluto_loopback = lb;
 
-        // Подбор Fs/полосы под текущий N_FFT (LTE-нумерология: Fs = N_FFT * 15 кГц).
+        // Подбор Fs/полосы под текущий режим.
         if (ImGui::Button("Подстроить под передачу")) {
-            switch (c.ofdm.n_fft) {
-                case 128:  c.rf.sample_rate_hz = 1.92e6;  c.rf.bandwidth_hz = 1.4e6; break;
-                case 256:  c.rf.sample_rate_hz = 3.84e6;  c.rf.bandwidth_hz = 3.0e6; break;
-                case 512:  c.rf.sample_rate_hz = 7.68e6;  c.rf.bandwidth_hz = 5.0e6; break;
-                case 1024: c.rf.sample_rate_hz = 15.36e6; c.rf.bandwidth_hz = 10.0e6; break;
-                default:   c.rf.sample_rate_hz = c.ofdm.n_fft * 15000.0;
-                           c.rf.bandwidth_hz = c.rf.sample_rate_hz * 0.75; break;
+            if (c.phy == PhyType::Lora) {
+                // Pluto не умеет Fs ниже ~520 кГц, поэтому для узкого LoRa-сигнала
+                // оверсэмплим до ближайшей степени двойки от BW, но не ниже ~1 МГц.
+                double sr = c.lora.bw_hz;
+                while (sr < 1.0e6) sr *= 2.0; // 125к->1М, 250к->1М, 500к->1М, 1М->1М
+                c.rf.sample_rate_hz = sr;
+                c.rf.bandwidth_hz = c.lora.bw_hz; // аналоговый фильтр = полоса LoRa
+            } else {
+                switch (c.ofdm.n_fft) { // LTE-нумерология: Fs = N_FFT * 15 кГц
+                    case 128:  c.rf.sample_rate_hz = 1.92e6;  c.rf.bandwidth_hz = 1.4e6; break;
+                    case 256:  c.rf.sample_rate_hz = 3.84e6;  c.rf.bandwidth_hz = 3.0e6; break;
+                    case 512:  c.rf.sample_rate_hz = 7.68e6;  c.rf.bandwidth_hz = 5.0e6; break;
+                    case 1024: c.rf.sample_rate_hz = 15.36e6; c.rf.bandwidth_hz = 10.0e6; break;
+                    default:   c.rf.sample_rate_hz = c.ofdm.n_fft * 15000.0;
+                               c.rf.bandwidth_hz = c.rf.sample_rate_hz * 0.75; break;
+                }
             }
         }
         ImGui::TextDisabled("loopback/Fs/полоса применяются при запуске/«Применить»");
@@ -392,10 +403,12 @@ void drawSettingsWindow(AppContext* ctx, RadioController* radio, bool* show_chat
     }
 
     if (ImGui::CollapsingHeader("LoRa")) {
-        ImGui::InputInt("SF", &c.lora.sf);
+        if (ImGui::InputInt("SF (5..15)", &c.lora.sf))
+            c.lora.sf = std::clamp(c.lora.sf, 5, 15);
         double bw = c.lora.bw_hz / 1e3;
         if (ImGui::InputDouble("BW, кГц", &bw)) c.lora.bw_hz = bw * 1e3;
-        ImGui::InputInt("CR (1..4)", &c.lora.cr);
+        if (ImGui::InputInt("CR (1..4)", &c.lora.cr))
+            c.lora.cr = std::clamp(c.lora.cr, 1, 4);
         ImGui::Checkbox("Совместимость с Semtech", &c.lora.semtech_compatible);
     }
 
@@ -526,19 +539,33 @@ void drawSpectrumWindow(AppContext* ctx) {
         ImGui::TextDisabled(ctx->stats.link_up.load() ? "(радио работает)" : "(радио выключено)");
 
 #ifdef SDR_HAVE_IMPLOT
+        // Реальная ось частоты: центр = несущая RX, ширина = sample_rate.
+        double f0, span, bwm;
+        {
+            std::lock_guard<std::mutex> lock(ctx->config_mutex);
+            f0   = ctx->config.rf.rx_freq_hz / 1e6;
+            span = ctx->config.rf.sample_rate_hz / 1e6;
+            bwm  = ctx->config.rf.bandwidth_hz / 1e6;
+        }
+        double xlo = f0 - span / 2, xhi = f0 + span / 2;
+
         std::vector<float> wf, last;
         int bins = 0, rows = 0;
         ctx->spectrum.snapshot(wf, last, bins, rows);
-        // Палитра «радуга»: слабые — синие, сильные — красные.
-        ImPlot::PushColormap(ImPlotColormap_Jet);
+        ImPlot::PushColormap(ImPlotColormap_Jet); // слабые синие, сильные красные
         if (bins > 0 &&
             ImPlot::BeginPlot("##waterfall", ImVec2(-1, -1),
                               ImPlotFlags_NoLegend | ImPlotFlags_NoMouseText)) {
-            ImPlot::SetupAxes("частота", "время",
-                              ImPlotAxisFlags_NoDecorations, ImPlotAxisFlags_NoDecorations);
+            ImPlot::SetupAxes("частота, МГц", "время",
+                              ImPlotAxisFlags_NoGridLines, ImPlotAxisFlags_NoDecorations);
+            ImPlot::SetupAxisLimits(ImAxis_X1, xlo, xhi, ImPlotCond_Always);
+            ImPlot::SetupAxisLimits(ImAxis_Y1, 0, 1, ImPlotCond_Always);
             ImPlot::PlotHeatmap("##wf", wf.data(), rows, bins,
                                 ctx->spectrum.db_min.load(), ctx->spectrum.db_max.load(),
-                                nullptr, ImPlotPoint(0, 0), ImPlotPoint(1, 1));
+                                nullptr, ImPlotPoint(xlo, 0), ImPlotPoint(xhi, 1));
+            // Вертикальные линии — края полосы (несущая ± BW/2).
+            double edges[2] = {f0 - bwm / 2, f0 + bwm / 2};
+            ImPlot::PlotInfLines("полоса", edges, 2);
             ImPlot::EndPlot();
         } else if (bins == 0) {
             ImGui::TextDisabled("Нет данных (запустите радио и приём).");

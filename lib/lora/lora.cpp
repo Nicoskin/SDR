@@ -124,27 +124,29 @@ std::vector<Bytes> LoraModem::demodulate(const SampleVec& iq) {
         while (bstart < avail && (double)std::norm(rx_buffer_[bstart]) < thr) ++bstart;
         if (bstart + (size_t)(header_syms + 3) * sps_ > avail) break; // ждём ещё
 
-        // 2. Точное выравнивание преамбулы вокруг bstart.
-        std::vector<cd> w(2 * sps_);
-        long lo = (long)bstart - sps_ / 2;
-        if (lo < 0) lo = 0;
-        long hi = (long)bstart + sps_;
-        double best_score = -1.0; long best_o = (long)bstart; int b_bin = 0;
-        for (long o = lo; o <= hi; o += osr_) {
-            if (o + 2L * sps_ > (long)avail) break;
-            double m0, m1;
+        // 2. Проверяем преамбулу прямо с bstart: несколько up-chirp'ов подряд должны
+        // дать пик в ОДНОМ бине (он же = смещение тайминга). Перебор не нужен —
+        // смещение корректируется этим бином b. Это дёшево (preamble_len FFT).
+        std::vector<cd> w(sps_);
+        long best_o = (long)bstart;
+        int b_bin = -1;
+        bool good = true;
+        long avg_bin = 0; int checked = 0;
+        for (int s = 0; s < p_.preamble_len; ++s) {
+            long o = best_o + (long)s * sps_;
+            if (o + sps_ > (long)avail) { good = false; break; }
             for (int n = 0; n < sps_; ++n) w[n] = toCd(rx_buffer_[o + n]);
-            int k0 = demodSymbol(w.data(), m0);
-            for (int n = 0; n < sps_; ++n) w[n] = toCd(rx_buffer_[o + sps_ + n]);
-            int k1 = demodSymbol(w.data(), m1);
-            if (std::abs(k0 - k1) <= 1 && m0 + m1 > best_score) {
-                best_score = m0 + m1; best_o = o; b_bin = k0;
-            }
+            double mg;
+            int kk = demodSymbol(w.data(), mg);
+            if (b_bin < 0) b_bin = kk;
+            if (std::abs(kk - b_bin) > 1) { good = false; break; } // не преамбула
+            avg_bin += kk; ++checked;
         }
-        if (best_score < 0) { // не нашли — выкидываем начало
+        if (!good || checked < p_.preamble_len) { // не преамбула — ищем дальше
             rx_buffer_.erase(rx_buffer_.begin(), rx_buffer_.begin() + std::min(avail, (size_t)bstart + sps_));
             continue;
         }
+        b_bin = (int)(avg_bin / std::max(1, checked));
 
         long data_start = best_o + (long)header_syms * sps_;
 
@@ -205,8 +207,8 @@ std::vector<Bytes> LoraModem::demodulate(const SampleVec& iq) {
         rx_buffer_.erase(rx_buffer_.begin(), rx_buffer_.begin() + consume);
     }
 
-    // Защита от разрастания буфера.
-    const size_t cap = (size_t)sps_ * 200000;
+    // Защита от разрастания буфера (~несколько крупных кадров).
+    const size_t cap = std::max<size_t>((size_t)sps_ * 4000, 4u * 1024 * 1024);
     if (rx_buffer_.size() > cap)
         rx_buffer_.erase(rx_buffer_.begin(), rx_buffer_.begin() + (rx_buffer_.size() - cap));
     return frames;

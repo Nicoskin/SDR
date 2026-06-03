@@ -55,8 +55,6 @@ std::vector<cd> OFDM_demod::demodulate(const std::vector<cd>& signal) {
     for (const auto& slot_result : demod_slot_results) {
         demod_signal.insert(demod_signal.end(), slot_result.begin(), slot_result.end());
     }
-    if (indexs_pss.size() >= 50) std::cout << std::endl;
-
     return demod_signal;
 }
 
@@ -93,21 +91,8 @@ std::vector<cd> OFDM_demod::divideByChannel(const std::vector<cd>& one_symb_freq
     return result;
 }
 
-void OFDM_demod::displayProgress(size_t n_slot, size_t total_slots) {
-    #pragma omp critical
-    {
-#ifdef _OPENMP
-        if (omp_get_thread_num() == 0) {
-            int progress = static_cast<int>(100.0 * (n_slot + 1) / total_slots * omp_get_num_threads());
-#else
-        {
-            int progress = static_cast<int>(100.0 * (n_slot + 1) / total_slots);
-#endif
-            if (progress > 100) progress = 100;
-            std::cout << "\r[" << progress << "%]";
-            std::cout.flush();
-        }
-    }
+void OFDM_demod::displayProgress(size_t, size_t) {
+    // Без вывода в консоль (раньше печатал прогресс [..%]).
 }
 
 std::vector<cd> OFDM_demod::convolve_fft(const std::vector<cd>& vec1, const std::vector<cd>& vec2) {
