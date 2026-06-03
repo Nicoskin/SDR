@@ -115,6 +115,8 @@ int main(int argc, char** argv) {
     float db_min = -100.0f, db_max = -20.0f;
     bool paused = false;
     double level_dbfs = -120;
+    int scroll_fps = 20; // скорость прокрутки водопада, строк/с
+    auto last_scroll = std::chrono::steady_clock::now();
 
     auto rebuildAxis = [&]() {
         double f0 = rf.rx_freq_hz / 1e6, span = rf.sample_rate_hz / 1e6;
@@ -145,7 +147,11 @@ int main(int argc, char** argv) {
                 std::vector<float> cur;
                 computeSpectrum(rx, N, cur);
                 current = cur;
-                if (!paused) {
+                auto now = std::chrono::steady_clock::now();
+                int interval = 1000 / std::max(1, scroll_fps);
+                if (!paused &&
+                    std::chrono::duration_cast<std::chrono::milliseconds>(now - last_scroll).count() >= interval) {
+                    last_scroll = now;
                     for (int r = rows - 1; r > 0; --r)
                         std::copy_n(&waterfall[(r - 1) * N], N, &waterfall[r * N]);
                     std::copy(cur.begin(), cur.end(), waterfall.begin());
@@ -181,6 +187,7 @@ int main(int argc, char** argv) {
             rebuildAxis();
         }
         ImGui::DragFloatRange2("Чувствительность, дБ", &db_min, &db_max, 1.0f, -180.0f, 10.0f, "мин %.0f", "макс %.0f");
+        ImGui::SliderInt("Скорость прокрутки", &scroll_fps, 1, 60, "%d стр/с");
         ImGui::Checkbox("Пауза водопада", &paused);
 
         ImGui::Separator();

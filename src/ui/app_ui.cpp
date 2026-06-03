@@ -352,7 +352,19 @@ void drawSettingsWindow(AppContext* ctx, RadioController* radio, bool* show_chat
         static const char* lbItems[] = {"выкл", "цифровой TX→RX", "RF (аналог)"};
         int lb = (c.rf.pluto_loopback >= 0 && c.rf.pluto_loopback <= 2) ? c.rf.pluto_loopback : 0;
         if (enumCombo("Внутр. loopback (Pluto)", &lb, lbItems, 3)) c.rf.pluto_loopback = lb;
-        ImGui::TextDisabled("loopback применяется при запуске/«Применить»");
+
+        // Подбор Fs/полосы под текущий N_FFT (LTE-нумерология: Fs = N_FFT * 15 кГц).
+        if (ImGui::Button("Подстроить под передачу")) {
+            switch (c.ofdm.n_fft) {
+                case 128:  c.rf.sample_rate_hz = 1.92e6;  c.rf.bandwidth_hz = 1.4e6; break;
+                case 256:  c.rf.sample_rate_hz = 3.84e6;  c.rf.bandwidth_hz = 3.0e6; break;
+                case 512:  c.rf.sample_rate_hz = 7.68e6;  c.rf.bandwidth_hz = 5.0e6; break;
+                case 1024: c.rf.sample_rate_hz = 15.36e6; c.rf.bandwidth_hz = 10.0e6; break;
+                default:   c.rf.sample_rate_hz = c.ofdm.n_fft * 15000.0;
+                           c.rf.bandwidth_hz = c.rf.sample_rate_hz * 0.75; break;
+            }
+        }
+        ImGui::TextDisabled("loopback/Fs/полоса применяются при запуске/«Применить»");
     }
 
     if (ImGui::CollapsingHeader("OFDM")) {
@@ -446,9 +458,12 @@ void drawStatusWindow(AppContext* ctx) {
         ImGui::TextDisabled("SDR: радио не запущено");
     } else if (streaming) {
         ImGui::TextColored(ImVec4(0.5f, 1.0f, 0.5f, 1.0f), "SDR: поток активен");
-        ImGui::Text("  RX: %.2f Мотсч/с, уровень %.1f дБFS", sps / 1e6, lvl);
-        if (lvl < -60.0)
-            ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "  низкий уровень — нет сигнала?");
+        ImGui::Text("  RX: %.2f Мотсч/с, уровень", sps / 1e6);
+        ImGui::SameLine();
+        // Цвет уровня: -90 дБFS (красный, плохо) -> -30 дБFS (зелёный, хорошо).
+        float t = std::clamp(static_cast<float>((lvl + 90.0) / 60.0), 0.0f, 1.0f);
+        ImVec4 col(1.0f - t, 0.30f + 0.70f * t, 0.25f, 1.0f);
+        ImGui::TextColored(col, "%.1f дБFS", lvl);
     } else {
         ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "SDR: нет данных от устройства");
     }

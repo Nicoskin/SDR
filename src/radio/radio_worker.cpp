@@ -98,7 +98,7 @@ void pushSpectrumIdle(AppContext* ctx) {
     int N = sb.fft_size.load();
     if (N < 32) N = 32;
     std::vector<float> db(N);
-    for (auto& v : db) v = -45.0f + static_cast<float>(std::rand() % 6); // нормир. шкала
+    for (auto& v : db) v = -100.0f + static_cast<float>(std::rand() % 6); // шумовой пол dBFS
     sb.push(db);
 }
 
@@ -153,8 +153,16 @@ void runRadio(AppContext* ctx) {
         return;
     }
 
+    // Идентификатор узла (стабилен в пределах процесса; у двух приложений разный).
+    static const uint32_t node_id = static_cast<uint32_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count()) ^
+        static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&cfg));
+    // Без loopback на Pluto свой TX просачивается в RX — фильтруем собственные кадры,
+    // чтобы не показывать свои сообщения как принятые.
+    bool filter_own = (cfg.transport == TransportType::Pluto && cfg.rf.pluto_loopback == 0);
+
     MacLayer mac(cipherKindOf(cfg.crypto.type), cfg.crypto.key, cfg.chat.arq,
-                 cfg.chat.ack_timeout_ms, cfg.chat.max_retries);
+                 cfg.chat.ack_timeout_ms, cfg.chat.max_retries, node_id, filter_own);
 
     // Сброс скоростных метрик при (пере)запуске радио.
     ctx->stats.rx_throughput_bps = 0.0;
@@ -182,7 +190,10 @@ void runRadio(AppContext* ctx) {
     auto sendFrame = [&](const Bytes& frame) {
         SampleVec tx = phy->modulate(frame);
         if (is_pluto && !tx.empty()) {
-            const size_t target = 262144; // ~65 мс при 4 МГц
+            // Один кадр повторяем в пределах ОДНОГО отправления (~32 мс), чтобы
+            // свободно работающий приёмник успел поймать чистую копию. Это не
+            // аппаратный cyclic: отправили — и всё, поток вернулся к нулям.
+            const size_t target = 131072; // ~32 мс при 4 МГц
             SampleVec rep;
             rep.reserve(target + tx.size());
             while (rep.size() < target) rep.insert(rep.end(), tx.begin(), tx.end());

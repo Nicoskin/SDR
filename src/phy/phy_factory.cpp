@@ -1,6 +1,7 @@
 #include "phy/iphy.h"
 #include "phy/null_phy.h"
 #include "phy/ofdm_phy.h"
+#include "phy/lora_phy.h"
 #include "core/runtime_config.h"
 
 #include <stdexcept>
@@ -17,7 +18,7 @@ std::unique_ptr<IPhy> makePhy(const RuntimeConfig& cfg) {
         case PhyType::ScOfdm:
             throw std::runtime_error("PHY 'sc-ofdm' ещё не реализован (этап 6)");
         case PhyType::Lora:
-            throw std::runtime_error("PHY 'lora' ещё не реализован (этап 5)");
+            return std::make_unique<LoraPhy>(cfg);
     }
     throw std::runtime_error("неизвестный тип PHY");
 }

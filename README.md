@@ -94,5 +94,5 @@ SoapySDR и FFTW3 подключаются автоматически, если 
 - [x] Этап 2 — порт OFDM в `lib/` (fft, qam, PSS/SSS/пилоты, ofdm mod/demod, freq sync) под `OfdmParams`; `OfdmPhy` + `SlotFramer` (длина+CRC32). Round-trip BER=0 на loopback @128/QPSK
 - [x] Этап 3 — MAC+ARQ (seq/ACK/ретрансмит/дедуп), шифрование (XOR + AES-128-CTR, без внешних либ, AES сверен с FIPS-197), `UdpIO` (диалог двух экземпляров без эфира), спектрограмма-водопад (ImPlot) + скорость в окне чата. Сквозной тест UDP+OFDM+MAC+AES+ARQ — PASS
 - [x] Этап 4 — `PlutoIO` (SoapySDR, полный дуплекс TX/RX через поток-насос, CS16, OFDM-масштаб 2^14 пишется напрямую в int16). Графа ошибок проверена (нет устройства → понятное сообщение, без падения). Требует подключённой Pluto+ для эфирного теста.
-- [ ] Этап 5 — LoRa (CSS)
+- [x] Этап 5 — LoRa (CSS): `lib/lora` (преамбула up-chirp, sync word, SFD down-chirp, символы=циклически сдвинутые чирпы по SF бит, CRC16) + `LoraPhy`. Несовместим с Semtech (свой sync, без whitening/interleaving/Hamming). Round-trip и сквозной чат (MAC+AES+ARQ) — PASS
 - [ ] Этап 6 — SC-OFDM и MIMO 2x2

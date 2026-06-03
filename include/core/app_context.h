@@ -68,8 +68,8 @@ struct SpectrumBuffer {
     std::atomic<int>   fft_size{128};   // размер FFT (бины спектра)
     std::atomic<int>   interval_ms{50}; // период строки в простое (без сигнала)
     std::atomic<bool>  paused{false};
-    std::atomic<float> db_min{-50.0f};  // нижняя граница цветовой шкалы (чувствительность)
-    std::atomic<float> db_max{0.0f};    // верхняя граница (строки нормированы к пику = 0 дБ)
+    std::atomic<float> db_min{-100.0f}; // нижняя граница цветовой шкалы, dBFS (чувствительность)
+    std::atomic<float> db_max{-20.0f};  // верхняя граница, dBFS
     mutable std::mutex mu;
     int bins = 0;
     int rows = 200;                 // высота водопада (число строк истории)

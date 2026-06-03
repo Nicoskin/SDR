@@ -72,7 +72,7 @@ struct ChatConfig {
     std::string nickname    = "user";
     bool        arq         = true;       // надёжная доставка (ACK + ретрансмит)
     int         ack_timeout_ms = 500;
-    int         max_retries  = 5;
+    int         max_retries  = 10;        // раундов дослылки недостающих фрагментов
 };
 
 struct UdpConfig {
