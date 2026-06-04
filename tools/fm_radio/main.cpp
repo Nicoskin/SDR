@@ -203,6 +203,13 @@ int main(int argc, char** argv) {
     rebuildAxis();
     double rx_level_db = -120, audio_peak = 0;
 
+    // --- свип-панорама всего диапазона ---
+    float scan_start = 88.0f, scan_stop = 108.0f;
+    const int kPanN = 1200;
+    std::vector<float> panorama(kPanN, -150.f), panFreq(kPanN, 0.f);
+    bool have_panorama = false, scanning = false;
+    std::vector<double> scanCenters; size_t scanIdx = 0; double scanSettleUntil = 0;
+
     auto startDev = [&]() {
         rf.rx_freq_hz = freq_mhz * 1e6;
         rf.tx_freq_hz = rf.rx_freq_hz;
@@ -227,6 +234,24 @@ int main(int argc, char** argv) {
     };
     auto restartIfRunning = [&]() { if (running) { stopDev(); startDev(); } };
 
+    auto stopScan = [&]() {
+        scanning = false;
+        if (dev) dev->setFrequency(freq_mhz * 1e6, freq_mhz * 1e6); // вернуть на станцию
+    };
+    auto startScan = [&]() {
+        if (!running || !dev) return;
+        double span = rf.sample_rate_hz / 1e6, step = std::max(0.3, span * 0.8);
+        scanCenters.clear();
+        for (double c = scan_start; c <= scan_stop + step * 0.5; c += step) scanCenters.push_back(c);
+        for (int i = 0; i < kPanN; ++i) {
+            panorama[i] = -150.f;
+            panFreq[i] = scan_start + (scan_stop - scan_start) * i / (kPanN - 1);
+        }
+        scanIdx = 0; scanning = true; have_panorama = true;
+        dev->setFrequency(scanCenters[0] * 1e6, scanCenters[0] * 1e6);
+        scanSettleUntil = SDL_GetTicks() / 1000.0 + 0.08;
+    };
+
     bool open = true;
     while (open) {
         SDL_Event e;
@@ -237,8 +262,31 @@ int main(int argc, char** argv) {
                 e.window.windowID == SDL_GetWindowID(window)) open = false;
         }
 
-        // --- приём + демодуляция ---
-        if (running && dev) {
+        // --- свип-панорама: один шаг скана (перестройка + накопление max-hold) ---
+        if (scanning && running && dev) {
+            double now_s = SDL_GetTicks() / 1000.0;
+            SampleVec rx; int n = dev->receive(rx, 65536, 0);
+            if (now_s >= scanSettleUntil && n >= Nf) {
+                std::vector<std::complex<double>> win(Nf);
+                for (int i = 0; i < Nf; ++i) win[i] = {rx[i].real(), rx[i].imag()};
+                auto S = fftshift(fft(win));
+                double center = scanCenters[scanIdx], span = rf.sample_rate_hz / 1e6;
+                for (int i = 0; i < Nf; ++i) {
+                    double f = center - span / 2 + span * i / (Nf - 1);
+                    if (f < scan_start || f > scan_stop) continue;
+                    int bi = (int)std::lround((f - scan_start) / (scan_stop - scan_start) * (kPanN - 1));
+                    if (bi >= 0 && bi < kPanN) {
+                        float db = (float)(20.0 * std::log10(std::abs(S[i]) / Nf / 32768.0 + 1e-12));
+                        if (db > panorama[bi]) panorama[bi] = db;
+                    }
+                }
+                if (++scanIdx >= scanCenters.size()) stopScan();
+                else { dev->setFrequency(scanCenters[scanIdx] * 1e6, scanCenters[scanIdx] * 1e6);
+                       scanSettleUntil = now_s + 0.08; }
+            }
+        }
+        // --- приём + демодуляция (когда не сканируем) ---
+        else if (running && dev) {
             SampleVec rx;
             int n = dev->receive(rx, 131072, 0);
             if (n > 0) {
@@ -368,6 +416,23 @@ int main(int argc, char** argv) {
             if (ImGui::Button("Стоп", ImVec2(-1, 0))) stopDev();
         }
 
+        // --- свип-панорама ---
+        ImGui::Spacing(); ImGui::Separator();
+        ImGui::TextUnformatted("Панорама диапазона");
+        ImGui::SetNextItemWidth(64); ImGui::InputFloat("от##scl", &scan_start, 0, 0, "%.1f");
+        ImGui::SameLine(); ImGui::SetNextItemWidth(64); ImGui::InputFloat("до, МГц##sch", &scan_stop, 0, 0, "%.1f");
+        if (!scanning) {
+            ImGui::BeginDisabled(!running);
+            if (ImGui::Button("Сканировать диапазон", ImVec2(-1, 0))) startScan();
+            ImGui::EndDisabled();
+            if (!running) ImGui::TextDisabled("(сначала «Старт»)");
+            else ImGui::TextDisabled("во время скана звук молчит");
+        } else {
+            float pr = scanCenters.empty() ? 0.f : (float)scanIdx / scanCenters.size();
+            ImGui::ProgressBar(pr, ImVec2(-1, 0), "сканирую…");
+            if (ImGui::Button("Стоп скан", ImVec2(-1, 0))) stopScan();
+        }
+
         // --- аудио ---
         ImGui::Spacing(); ImGui::Separator();
         if (ImGui::Button("Тест-тон 1 кГц") && adev) {
@@ -428,7 +493,23 @@ int main(int argc, char** argv) {
         ImGui::SetNextWindowPos(ImVec2(leftW, 0), ImGuiCond_Always);
         ImGui::SetNextWindowSize(ImVec2((float)winW - leftW, (float)winH), ImGuiCond_Always);
         ImGui::Begin("Спектр RF", nullptr, pin);
-        ImGui::TextDisabled("Обзор %.2f МГц; пики = станции. Слышимая полоса %.0f кГц (между ─ ─)",
+
+        // Панорама всего диапазона (если был скан) — сверху.
+        if (have_panorama) {
+            ImGui::TextDisabled("Панорама %.1f–%.1f МГц (max-hold по скану); пики = станции",
+                                scan_start, scan_stop);
+            if (ImPlot::BeginPlot("##pano", ImVec2(-1, winH * 0.42f))) {
+                ImPlot::SetupAxes("МГц", "дБFS");
+                ImPlot::SetupAxisLimits(ImAxis_Y1, -120, 0, ImPlotCond_Once);
+                ImPlot::SetupAxisLimits(ImAxis_X1, scan_start, scan_stop, ImPlotCond_Always);
+                ImPlot::PlotLine("панорама", panFreq.data(), panorama.data(), kPanN);
+                double cf = freq_mhz; ImPlot::PlotInfLines("выбрано", &cf, 1);
+                ImPlot::EndPlot();
+            }
+            ImGui::Separator();
+        }
+
+        ImGui::TextDisabled("Текущий обзор %.2f МГц; слышимая полоса %.0f кГц (между ─ ─)",
                             rf.sample_rate_hz / 1e6, chan_width_khz);
         if (ImPlot::BeginPlot("##rf", ImVec2(-1, -1))) {
             ImPlot::SetupAxes("МГц", "дБFS");

@@ -38,6 +38,7 @@ public:
     std::string txStats() const;   // диагностика передачи
     size_t      txPending() const; // сколько отсчётов ждёт в TX-очереди (для подкачки)
     void setGains(double rx_gain_db, double tx_gain_db) override;
+    void setFrequency(double rx_freq_hz, double tx_freq_hz); // живая перестройка (для свипа)
 
 private:
     void pump();
@@ -55,6 +56,10 @@ private:
     std::atomic<double> want_tx_gain_{0.0};
     double              appl_rx_gain_ = 1e9; // несовпадает -> применить в насосе
     double              appl_tx_gain_ = 1e9;
+    std::atomic<double> want_rx_freq_{0.0};  // живая перестройка частоты (свип)
+    std::atomic<double> want_tx_freq_{0.0};
+    double              appl_rx_freq_ = 1e18;
+    double              appl_tx_freq_ = 1e18;
     std::thread         thread_;
 
     std::mutex              rx_mu_;
