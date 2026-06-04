@@ -33,6 +33,7 @@ public:
     std::vector<Bytes> demodulate(const SampleVec& iq) override;
     const char* name() const override { return dft_spread_ ? "sc-ofdm" : "ofdm"; }
     double lastSnrDb() const override { return last_snr_db_; }
+    SampleVec takeConstellation() override { return last_constellation_; }
 
 private:
     OfdmParams p_;
@@ -40,6 +41,7 @@ private:
     bool amp_pilots_high_ = true;
     bool dft_spread_ = false;
     double last_snr_db_ = 0.0;
+    SampleVec last_constellation_; // прорежённые эквализ. символы для отображения
 
     std::unique_ptr<OFDM_mod>   omod_;
     std::unique_ptr<OFDM_demod> odemod_;

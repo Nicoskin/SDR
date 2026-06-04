@@ -96,6 +96,7 @@ int main(int argc, char** argv) {
     float db_min = -100.0f, db_max = -20.0f;
     bool paused = false;
     double level_dbfs = -120;
+    std::vector<float> iqx, iqy; // сырое IQ-облако (I/Q скаттер)
     int rows_per_sec = 30;                        // скорость прокрутки, строк/с
 
     auto rebuildAxis = [&]() {
@@ -124,6 +125,11 @@ int main(int argc, char** argv) {
                 for (int i = 0; i < n; ++i)
                     pw += (double)rx[i].real()*rx[i].real() + (double)rx[i].imag()*rx[i].imag();
                 level_dbfs = 20.0 * std::log10(std::sqrt(pw / n) / 32768.0 + 1e-9);
+
+                // Сырое IQ-облако: прорежаем до ~512 точек, нормируем к полной шкале.
+                int istep = std::max(1, n / 512);
+                iqx.clear(); iqy.clear();
+                for (int i = 0; i < n; i += istep) { iqx.push_back(rx[i].real() / 32768.f); iqy.push_back(rx[i].imag() / 32768.f); }
 
                 double sr = rf.sample_rate_hz; if (sr <= 0) sr = 1e6;
                 double spr = std::max((double)N, sr / std::max(1, rows_per_sec));
@@ -238,6 +244,20 @@ int main(int argc, char** argv) {
             ImGui::Text("Уровень RX: %.1f дБFS", level_dbfs);
             if (level_dbfs < -90) ImGui::TextColored(ImVec4(1,0.8f,0.3f,1), "очень низкий — нет сигнала/антенны?");
             ImGui::TextDisabled("loopback>0 отключает антенну (видно только свой TX)");
+        }
+
+        // IQ-созвездие (сырое облако I/Q принятого сигнала).
+        ImGui::Separator();
+        ImGui::Text("IQ-созвездие:");
+        if (!iqx.empty() && ImPlot::BeginPlot("##iq", ImVec2(-1, 280),
+                                              ImPlotFlags_NoLegend | ImPlotFlags_Equal)) {
+            ImPlot::SetupAxes("I", "Q", ImPlotAxisFlags_None, ImPlotAxisFlags_None);
+            ImPlot::SetupAxisLimits(ImAxis_X1, -1.0, 1.0, ImPlotCond_Once);
+            ImPlot::SetupAxisLimits(ImAxis_Y1, -1.0, 1.0, ImPlotCond_Once);
+            ImPlot::PlotScatter("iq", iqx.data(), iqy.data(), (int)iqx.size());
+            ImPlot::EndPlot();
+        } else if (iqx.empty()) {
+            ImGui::TextDisabled("(нет данных — запустите приём)");
         }
         ImGui::PopItemWidth();
         ImGui::End();

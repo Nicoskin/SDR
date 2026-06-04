@@ -320,6 +320,8 @@ void runRadio(AppContext* ctx) {
 
             if (do_demod) {
                 auto frames = phy->demodulate(rx);
+                auto cpts = phy->takeConstellation();
+                if (!cpts.empty()) ctx->constellation.set(cpts);
                 if (!frames.empty()) ctx->stats.snr_db = phy->lastSnrDb();
                 for (const auto& f : frames) {
                     auto out = mac.onFrame(f, now);

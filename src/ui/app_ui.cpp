@@ -612,6 +612,39 @@ void drawSpectrumWindow(AppContext* ctx) {
     ImGui::End();
 }
 
+// Окно «Созвездие» — скаттер эквализованных QAM-символов (OFDM/SC-OFDM).
+void drawConstellationWindow(AppContext* ctx) {
+    ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.62f,
+                                   vp->WorkPos.y + vp->WorkSize.y * 0.30f),
+                            ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(vp->WorkSize.x * 0.24f, vp->WorkSize.y * 0.30f),
+                            ImGuiCond_FirstUseEver);
+    if (ImGui::Begin("Созвездие")) {
+#ifdef SDR_HAVE_IMPLOT
+        SampleVec pts = ctx->constellation.get();
+        if (!pts.empty()) {
+            std::vector<float> xs, ys; xs.reserve(pts.size()); ys.reserve(pts.size());
+            for (const auto& p : pts) { xs.push_back(p.real()); ys.push_back(p.imag()); }
+            if (ImPlot::BeginPlot("##constel", ImVec2(-1, -1),
+                                  ImPlotFlags_NoLegend | ImPlotFlags_Equal)) {
+                ImPlot::SetupAxes("I", "Q");
+                ImPlot::SetupAxisLimits(ImAxis_X1, -1.6, 1.6, ImPlotCond_Once);
+                ImPlot::SetupAxisLimits(ImAxis_Y1, -1.6, 1.6, ImPlotCond_Once);
+                ImPlot::PlotScatter("символы", xs.data(), ys.data(), (int)xs.size());
+                ImPlot::EndPlot();
+            }
+            ImGui::TextDisabled("точек: %zu (OFDM/SC-OFDM)", pts.size());
+        } else {
+            ImGui::TextDisabled("Нет данных. Нужен приём OFDM/SC-OFDM.");
+        }
+#else
+        ImGui::TextDisabled("Созвездие недоступно (собрано без ImPlot).");
+#endif
+    }
+    ImGui::End();
+}
+
 // Начальная док-раскладка: слева Статус (сверху) и Настройки (снизу),
 // Чат и Спектр — плавающие справа. Строится один раз, если нет imgui.ini.
 void buildDefaultLayout(ImGuiID dockspace_id) {
@@ -720,6 +753,7 @@ void runGui(AppContext* ctx, RadioController* radio) {
         drawStatusWindow(ctx);
         drawSettingsWindow(ctx, radio, &show_chat);
         drawSpectrumWindow(ctx);
+        drawConstellationWindow(ctx);
         if (show_chat) {
             if (!drawChatWindow(ctx, chat_log)) {
                 show_chat = false;

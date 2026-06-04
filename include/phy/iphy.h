@@ -27,6 +27,10 @@ public:
 
     // Оценка SNR/SINR последнего принятого кадра (дБ). 0, если не поддерживается.
     virtual double lastSnrDb() const { return 0.0; }
+
+    // Последнее принятое созвездие (эквализованные QAM-символы) для отображения.
+    // Пусто, если PHY не имеет дискретного созвездия (LoRa/Null).
+    virtual SampleVec takeConstellation() { return {}; }
 };
 
 // Фабрика PHY по конфигу. Бросает std::runtime_error для нереализованных режимов.

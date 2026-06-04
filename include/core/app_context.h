@@ -103,6 +103,14 @@ struct SpectrumBuffer {
     }
 };
 
+// Буфер созвездия (эквализованные QAM-символы). Заполняется радио, читается UI.
+struct ConstellationBuffer {
+    mutable std::mutex mu;
+    SampleVec points;
+    void set(const SampleVec& p) { std::lock_guard<std::mutex> l(mu); points = p; }
+    SampleVec get() const { std::lock_guard<std::mutex> l(mu); return points; }
+};
+
 // Разделяемое состояние приложения. Конфиг защищён мьютексом, т.к. GUI его
 // редактирует в рантайме, а поток радио читает.
 struct AppContext {
@@ -119,6 +127,7 @@ struct AppContext {
 
     LinkStats stats;
     SpectrumBuffer spectrum;
+    ConstellationBuffer constellation;
 
     // Сырой RX-поток для спектра (его обрабатывает ОТДЕЛЬНЫЙ поток, чтобы не
     // конкурировать с демодуляцией за CPU). Поток радио сюда только копирует.

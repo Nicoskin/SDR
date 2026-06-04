@@ -112,6 +112,13 @@ std::vector<Bytes> OfdmPhy::demodulate(const SampleVec& iq) {
 
     last_snr_db_ = odemod_->last_sinr_db;
     if (dft_spread_) dftSpreadBlocks(demod_sym, p_.n_active(), /*inverse=*/true); // SC-FDMA де-спред
+
+    // Сохраняем созвездие (прорежаем до ~600 точек) для отображения в UI.
+    last_constellation_.clear();
+    int cstep = std::max(1, (int)demod_sym.size() / 600);
+    for (size_t i = 0; i < demod_sym.size(); i += cstep)
+        last_constellation_.emplace_back((float)demod_sym[i].real(), (float)demod_sym[i].imag());
+
     auto rx_bits = qdemod_->demodulate(demod_sym);
 
     int bps = p_.bits_per_slot();
