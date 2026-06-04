@@ -671,7 +671,7 @@ void runGui(AppContext* ctx, RadioController* radio) {
     ImPlot::CreateContext();
 #endif
     ImGuiIO& io = ImGui::GetIO();
-    io.IniFilename = "sdr_ui.ini"; // отдельный layout от spectrum_probe
+    io.IniFilename = "config/sdr_ui.ini"; // layout в папке config
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
     ImGui::StyleColorsDark();
@@ -694,7 +694,7 @@ void runGui(AppContext* ctx, RadioController* radio) {
 
     std::vector<ChatMessage> chat_log;
     bool show_chat = false;
-    bool layout_built = std::filesystem::exists("sdr_ui.ini"); // не перестраивать, если есть сохранённая раскладка
+    bool layout_built = std::filesystem::exists("config/sdr_ui.ini"); // не перестраивать, если есть сохранённая раскладка
 
     while (ctx->running.load()) {
         SDL_Event event;

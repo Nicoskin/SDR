@@ -7,3 +7,9 @@
 *.iq
 /fm_capture.txt
 /downloads
+
+# Layout-файлы окон ImGui (состояние пользователя, не в репозиторий)
+config/sdr_ui.ini
+config/spectrum_probe.ini
+config/fm_radio.ini
+config/jammer.ini

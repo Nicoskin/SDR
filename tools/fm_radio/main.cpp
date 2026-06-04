@@ -115,7 +115,7 @@ int main(int argc, char** argv) {
     ImGui::CreateContext();
     ImPlot::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
-    io.IniFilename = "fm_radio.ini";
+    io.IniFilename = "config/fm_radio.ini";
     ImGui::StyleColorsDark();
     {
         static const char* fonts[] = {

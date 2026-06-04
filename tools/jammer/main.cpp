@@ -39,7 +39,7 @@ int main(int, char**) {
     ImGui::CreateContext();
     ImPlot::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
-    io.IniFilename = "jammer.ini";
+    io.IniFilename = "config/jammer.ini";
     ImGui::StyleColorsDark();
     {
         static const char* fonts[] = {

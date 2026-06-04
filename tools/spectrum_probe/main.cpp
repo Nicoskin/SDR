@@ -54,7 +54,7 @@ int main(int argc, char** argv) {
     ImGui::CreateContext();
     ImPlot::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
-    io.IniFilename = "spectrum_probe.ini"; // свой layout, не общий с основным приложением
+    io.IniFilename = "config/spectrum_probe.ini"; // layout в папке config
     ImGui::StyleColorsDark();
     {
         static const char* fonts[] = {
