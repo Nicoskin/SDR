@@ -19,8 +19,9 @@ GUI-чат со сменными физическими уровнями (OFDM /
 ## Возможности
 
 - **PHY**: OFDM (порт LTE-подобного, PSS/SSS Zadoff-Chu, пилоты, частотная синхра,
-  QPSK/16/64-QAM, рантайм-параметры `N_FFT`/CP/cell_id) и **LoRa CSS** (преамбула
-  up-chirp, sync word, SFD, явный заголовок с CRC, верификация sync word).
+  QPSK/16/64-QAM, рантайм-параметры `N_FFT`/CP/cell_id), **SC-OFDM** (DFT-spread/
+  SC-FDMA — низкий PAPR) и **LoRa CSS** (преамбула up-chirp, sync word, SFD, явный
+  заголовок с CRC, верификация sync word).
 - **Транспорт**: `loopback` (в памяти), `udp` (два окна на одном ПК без эфира),
   `pluto` (реальный эфир, полный дуплекс; есть RX-only режим для приёмника).
 - **MAC**: нумерация, ACK, ретрансмиты (selective-repeat), дедуп, фрагментация
@@ -158,5 +159,6 @@ g++ -std=c++17 -O2 -I include -I lib tests/rds_lib_test.cpp lib/rds/rds.cpp -o /
 - [x] LoRa CSS (`lib/lora`, `LoraPhy`, явный заголовок+CRC, верификация sync word)
 - [x] FM-радио со звуком + **RDS** (PS/RT/PI), офлайн-декодер `rds_decode`
 - [x] Джаммер (шум/тон/свип/много тонов; учебный стенд, с подтверждением передачи)
-- [ ] SC-OFDM и MIMO 2×2
+- [x] SC-OFDM (DFT-spread / SC-FDMA, низкий PAPR; round-trip BER=0, PAPR ≈ на 9 дБ ниже OFDM)
+- [ ] MIMO 2×2
 - [ ] FEC (свёрточный код + Витерби)

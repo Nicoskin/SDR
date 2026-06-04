@@ -16,7 +16,7 @@ std::unique_ptr<IPhy> makePhy(const RuntimeConfig& cfg) {
         case PhyType::Ofdm:
             return std::make_unique<OfdmPhy>(cfg);
         case PhyType::ScOfdm:
-            throw std::runtime_error("PHY 'sc-ofdm' ещё не реализован (этап 6)");
+            return std::make_unique<OfdmPhy>(cfg, /*dft_spread=*/true); // DFT-spread OFDM
         case PhyType::Lora:
             return std::make_unique<LoraPhy>(cfg);
     }

@@ -5,6 +5,9 @@
 #include "ofdm/ofdm_demod.h"
 #include "qam/qam.h"
 
+#include <cmath>
+#include <vector>
+
 namespace sdr {
 
 namespace {
@@ -17,6 +20,28 @@ int iqBitsFromMod(ModType m) {
         case ModType::Qam64: return 6;
     }
     return 2;
+}
+
+// Поблочный унитарный DFT (M=blk) над всем вектором символов. inverse=false —
+// прямой (предкодирование SC-FDMA на передаче), true — обратный (на приёме).
+// Нормировка 1/sqrt(M) -> унитарно: точный round-trip и сохранение средней
+// мощности на элемент (масштабирование OFDM_mod остаётся валидным). O(M^2).
+void dftSpreadBlocks(std::vector<cd>& v, int blk, bool inverse) {
+    if (blk <= 1) return;
+    const double sgn = inverse ? +1.0 : -1.0;
+    const double norm = 1.0 / std::sqrt((double)blk);
+    std::vector<cd> tmp(blk);
+    for (size_t off = 0; off + blk <= v.size(); off += blk) {
+        for (int k = 0; k < blk; ++k) {
+            cd acc(0.0, 0.0);
+            for (int n = 0; n < blk; ++n) {
+                double ph = sgn * 2.0 * M_PI * k * n / blk;
+                acc += v[off + n] * cd(std::cos(ph), std::sin(ph));
+            }
+            tmp[k] = acc * norm;
+        }
+        for (int k = 0; k < blk; ++k) v[off + k] = tmp[k];
+    }
 }
 
 OfdmParams paramsFromConfig(const RuntimeConfig& cfg) {
@@ -33,8 +58,8 @@ OfdmParams paramsFromConfig(const RuntimeConfig& cfg) {
 
 } // namespace
 
-OfdmPhy::OfdmPhy(const RuntimeConfig& cfg)
-    : p_(paramsFromConfig(cfg)), framer_(p_.bits_per_slot()) {
+OfdmPhy::OfdmPhy(const RuntimeConfig& cfg, bool dft_spread)
+    : p_(paramsFromConfig(cfg)), framer_(p_.bits_per_slot()), dft_spread_(dft_spread) {
     omod_   = std::make_unique<OFDM_mod>(p_, amp_pilots_high_);
     odemod_ = std::make_unique<OFDM_demod>(p_, amp_pilots_high_);
     qmod_   = std::make_unique<QAM_mod>();
@@ -46,6 +71,8 @@ OfdmPhy::~OfdmPhy() = default;
 SampleVec OfdmPhy::modulate(const Bytes& frame) {
     auto slots = framer_.frame(frame);
     auto sym = qmod_->modulate(slots, modTypeFromBits(p_.iq_bits));
+    if (dft_spread_) // SC-FDMA предкод: M-точечный DFT по блокам данных в каждом слоте
+        for (auto& row : sym) dftSpreadBlocks(row, p_.n_active(), /*inverse=*/false);
     auto tx = omod_->modulate(sym); // cd, масштаб 2^14
 
     // Запас нулей спереди/сзади (нужно демодулятору для sinr/окна CP).
@@ -84,6 +111,7 @@ std::vector<Bytes> OfdmPhy::demodulate(const SampleVec& iq) {
     }
 
     last_snr_db_ = odemod_->last_sinr_db;
+    if (dft_spread_) dftSpreadBlocks(demod_sym, p_.n_active(), /*inverse=*/true); // SC-FDMA де-спред
     auto rx_bits = qdemod_->demodulate(demod_sym);
 
     int bps = p_.bits_per_slot();
