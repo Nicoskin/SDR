@@ -39,6 +39,8 @@ public:
     size_t      txPending() const; // сколько отсчётов ждёт в TX-очереди (для подкачки)
     void setGains(double rx_gain_db, double tx_gain_db) override;
     void setFrequency(double rx_freq_hz, double tx_freq_hz); // живая перестройка (для свипа)
+    void setBandwidth(double rx_bw_hz, double tx_bw_hz);      // живая смена полосы (для свипа)
+    void flushRx();                                          // сбросить накопленный RX
 
 private:
     void pump();
@@ -60,6 +62,10 @@ private:
     std::atomic<double> want_tx_freq_{0.0};
     double              appl_rx_freq_ = 1e18;
     double              appl_tx_freq_ = 1e18;
+    std::atomic<double> want_rx_bw_{0.0};    // живая смена полосы (свип)
+    std::atomic<double> want_tx_bw_{0.0};
+    double              appl_rx_bw_ = 1e18;
+    double              appl_tx_bw_ = 1e18;
     std::thread         thread_;
 
     std::mutex              rx_mu_;

@@ -206,7 +206,7 @@ int main(int argc, char** argv) {
     // --- свип-панорама всего диапазона ---
     float scan_start = 88.0f, scan_stop = 108.0f;
     const int kPanN = 1200;
-    const double kScanUsable = 0.6; // берём только центральные 60% сегмента (края завалены)
+    const double kScanUsable = 0.5; // берём центральные 50% сегмента (плотнее -> ровнее стыки)
     std::vector<float> panorama(kPanN, -150.f), panFreq(kPanN, 0.f);
     bool have_panorama = false, scanning = false;
     std::vector<double> scanCenters; size_t scanIdx = 0; double scanSettleUntil = 0;
@@ -237,7 +237,13 @@ int main(int argc, char** argv) {
 
     auto stopScan = [&]() {
         scanning = false;
-        if (dev) dev->setFrequency(freq_mhz * 1e6, freq_mhz * 1e6); // вернуть на станцию
+        if (dev) {
+            dev->setBandwidth(rf.bandwidth_hz, rf.bandwidth_hz);     // вернуть узкую полосу
+            dev->setFrequency(freq_mhz * 1e6, freq_mhz * 1e6);       // вернуть на станцию
+            dev->flushRx();                                         // выкинуть хлам скана (без лага)
+        }
+        if (adev) SDL_ClearQueuedAudio(adev);
+        openAudio();                                                // поднять аудио после простоя
     };
     auto startScan = [&]() {
         if (!running || !dev) return;
@@ -249,8 +255,10 @@ int main(int argc, char** argv) {
             panFreq[i] = scan_start + (scan_stop - scan_start) * i / (kPanN - 1);
         }
         scanIdx = 0; scanning = true; have_panorama = true;
+        dev->setBandwidth(rf.sample_rate_hz, rf.sample_rate_hz); // широкая полоса -> плоский сегмент
         dev->setFrequency(scanCenters[0] * 1e6, scanCenters[0] * 1e6);
-        scanSettleUntil = SDL_GetTicks() / 1000.0 + 0.08;
+        dev->flushRx();
+        scanSettleUntil = SDL_GetTicks() / 1000.0 + 0.10;
     };
 
     bool open = true;
@@ -284,7 +292,7 @@ int main(int argc, char** argv) {
                 }
                 if (++scanIdx >= scanCenters.size()) stopScan();
                 else { dev->setFrequency(scanCenters[scanIdx] * 1e6, scanCenters[scanIdx] * 1e6);
-                       scanSettleUntil = now_s + 0.08; }
+                       dev->flushRx(); scanSettleUntil = now_s + 0.08; }
             }
         }
         // --- приём + демодуляция (когда не сканируем) ---
@@ -518,7 +526,7 @@ int main(int argc, char** argv) {
             if (ImPlot::BeginPlot("##pano", ImVec2(-1, winH * 0.42f))) {
                 ImPlot::SetupAxes("МГц", "дБFS");
                 ImPlot::SetupAxisLimits(ImAxis_Y1, -120, 0, ImPlotCond_Once);
-                ImPlot::SetupAxisLimits(ImAxis_X1, scan_start, scan_stop, ImPlotCond_Always);
+                ImPlot::SetupAxisLimits(ImAxis_X1, scan_start, scan_stop, ImPlotCond_Once); // Once -> можно зумить по X
                 ImPlot::PlotLine("панорама", panFreq.data(), panorama.data(), kPanN);
                 double cf = freq_mhz; ImPlot::PlotInfLines("выбрано", &cf, 1);
                 ImPlot::EndPlot();

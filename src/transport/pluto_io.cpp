@@ -78,6 +78,8 @@ bool PlutoIO::open() {
     want_tx_gain_ = rf_.tx_gain_db; appl_tx_gain_ = rf_.tx_gain_db;
     want_rx_freq_ = rf_.rx_freq_hz; appl_rx_freq_ = rf_.rx_freq_hz;
     want_tx_freq_ = rf_.tx_freq_hz; appl_tx_freq_ = rf_.tx_freq_hz;
+    want_rx_bw_ = rf_.bandwidth_hz; appl_rx_bw_ = rf_.bandwidth_hz;
+    want_tx_bw_ = rf_.bandwidth_hz; appl_tx_bw_ = rf_.bandwidth_hz;
     ns_per_sample_ = (rf_.sample_rate_hz > 0) ? 1e9 / rf_.sample_rate_hz : 250.0;
 
     dev_ = d; rx_ = rx; tx_ = tx;
@@ -119,6 +121,14 @@ void PlutoIO::pump() {
         double wtf = want_tx_freq_.load();
         if (tx_ && wtf > 0 && wtf != appl_tx_freq_) {
             SoapySDRDevice_setFrequency(dev(dev_), SOAPY_SDR_TX, 0, wtf, nullptr); appl_tx_freq_ = wtf;
+        }
+        double wrb = want_rx_bw_.load();
+        if (rx_ && wrb > 0 && wrb != appl_rx_bw_) {
+            SoapySDRDevice_setBandwidth(dev(dev_), SOAPY_SDR_RX, 0, wrb); appl_rx_bw_ = wrb;
+        }
+        double wtb = want_tx_bw_.load();
+        if (tx_ && wtb > 0 && wtb != appl_tx_bw_) {
+            SoapySDRDevice_setBandwidth(dev(dev_), SOAPY_SDR_TX, 0, wtb); appl_tx_bw_ = wtb;
         }
 
         // --- приём (если есть RX-поток) ---
@@ -194,6 +204,16 @@ void PlutoIO::setFrequency(double rx_freq_hz, double tx_freq_hz) {
     want_tx_freq_ = tx_freq_hz;
 }
 
+void PlutoIO::setBandwidth(double rx_bw_hz, double tx_bw_hz) {
+    want_rx_bw_ = rx_bw_hz; // применяется в потоке-насосе
+    want_tx_bw_ = tx_bw_hz;
+}
+
+void PlutoIO::flushRx() {
+    std::lock_guard<std::mutex> l(rx_mu_);
+    rx_fifo_.clear();
+}
+
 std::string PlutoIO::txStats() const {
     char b[192];
     std::snprintf(b, sizeof(b),
@@ -242,6 +262,8 @@ int  PlutoIO::transmit(const SampleVec&) { return -1; }
 int  PlutoIO::receive(SampleVec& out, int, int) { out.clear(); return -1; }
 void PlutoIO::setGains(double, double) {}
 void PlutoIO::setFrequency(double, double) {}
+void PlutoIO::setBandwidth(double, double) {}
+void PlutoIO::flushRx() {}
 std::string PlutoIO::txStats() const { return {}; }
 size_t PlutoIO::txPending() const { return 0; }
 } // namespace sdr
