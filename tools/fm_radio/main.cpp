@@ -206,6 +206,7 @@ int main(int argc, char** argv) {
     // --- свип-панорама всего диапазона ---
     float scan_start = 88.0f, scan_stop = 108.0f;
     const int kPanN = 1200;
+    const double kScanUsable = 0.6; // берём только центральные 60% сегмента (края завалены)
     std::vector<float> panorama(kPanN, -150.f), panFreq(kPanN, 0.f);
     bool have_panorama = false, scanning = false;
     std::vector<double> scanCenters; size_t scanIdx = 0; double scanSettleUntil = 0;
@@ -240,7 +241,7 @@ int main(int argc, char** argv) {
     };
     auto startScan = [&]() {
         if (!running || !dev) return;
-        double span = rf.sample_rate_hz / 1e6, step = std::max(0.3, span * 0.8);
+        double span = rf.sample_rate_hz / 1e6, step = std::max(0.3, span * kScanUsable);
         scanCenters.clear();
         for (double c = scan_start; c <= scan_stop + step * 0.5; c += step) scanCenters.push_back(c);
         for (int i = 0; i < kPanN; ++i) {
@@ -274,6 +275,7 @@ int main(int argc, char** argv) {
                 for (int i = 0; i < Nf; ++i) {
                     double f = center - span / 2 + span * i / (Nf - 1);
                     if (f < scan_start || f > scan_stop) continue;
+                    if (std::abs(f - center) > span * kScanUsable * 0.5) continue; // только центр сегмента
                     int bi = (int)std::lround((f - scan_start) / (scan_stop - scan_start) * (kPanN - 1));
                     if (bi >= 0 && bi < kPanN) {
                         float db = (float)(20.0 * std::log10(std::abs(S[i]) / Nf / 32768.0 + 1e-12));
@@ -359,6 +361,21 @@ int main(int argc, char** argv) {
                     if (queued < maxq)
                         SDL_QueueAudio(adev, audio.data(), (Uint32)(audio.size() * sizeof(float)));
                 }
+            }
+        }
+
+        // Аудио-watchdog: в WSLg pulse-синк может «уснуть» после простоя (например
+        // после скана) — очередь перестаёт убывать. Если она держится полной >1.5 с,
+        // переоткрываем устройство, чтобы возобновить воспроизведение.
+        {
+            static double audio_ok_t = 0; double nowt = SDL_GetTicks() / 1000.0;
+            if (running && adev && !scanning) {
+                Uint32 q = SDL_GetQueuedAudioSize(adev);
+                Uint32 maxq = (Uint32)(kAudioRate * sizeof(float) * 0.4);
+                if (q < maxq * 9 / 10) audio_ok_t = nowt;        // очередь убывает -> живо
+                else if (nowt - audio_ok_t > 1.5) { openAudio(); audio_ok_t = nowt; } // встало -> kick
+            } else {
+                audio_ok_t = nowt;
             }
         }
 
