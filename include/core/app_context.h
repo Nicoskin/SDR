@@ -107,7 +107,8 @@ struct SpectrumBuffer {
 struct ConstellationBuffer {
     mutable std::mutex mu;
     SampleVec points;
-    void set(const SampleVec& p) { std::lock_guard<std::mutex> l(mu); points = p; }
+    std::atomic<uint64_t> gen{0};   // ++ при каждом новом наборе (UI ловит новые пачки)
+    void set(const SampleVec& p) { std::lock_guard<std::mutex> l(mu); points = p; gen.fetch_add(1); }
     SampleVec get() const { std::lock_guard<std::mutex> l(mu); return points; }
 };
 

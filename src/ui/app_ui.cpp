@@ -622,22 +622,49 @@ void drawConstellationWindow(AppContext* ctx) {
                             ImGuiCond_FirstUseEver);
     if (ImGui::Begin("Созвездие")) {
 #ifdef SDR_HAVE_IMPLOT
-        SampleVec pts = ctx->constellation.get();
-        if (!pts.empty()) {
-            std::vector<float> xs, ys; xs.reserve(pts.size()); ys.reserve(pts.size());
-            for (const auto& p : pts) { xs.push_back(p.real()); ys.push_back(p.imag()); }
-            if (ImPlot::BeginPlot("##constel", ImVec2(-1, -1),
-                                  ImPlotFlags_NoLegend | ImPlotFlags_Equal)) {
-                ImPlot::SetupAxes("I", "Q");
-                ImPlot::SetupAxisLimits(ImAxis_X1, -1.6, 1.6, ImPlotCond_Once);
-                ImPlot::SetupAxisLimits(ImAxis_Y1, -1.6, 1.6, ImPlotCond_Once);
-                ImPlot::PlotScatter("символы", xs.data(), ys.data(), (int)xs.size());
-                ImPlot::EndPlot();
+        // Послесвечение (фосфор): храним пачки точек с временем; новые яркие/залитые,
+        // старые тускнеют — заливка гаснет квадратично, остаётся только обводка.
+        static float lifetime = 2.0f;       // время жизни точки, с
+        static uint64_t last_gen = 0;
+        static std::deque<std::pair<double, SampleVec>> hist;
+
+        ImGui::SetNextItemWidth(-120);
+        ImGui::SliderFloat("Длительность, с", &lifetime, 0.2f, 15.0f, "%.1f");
+
+        double now = ImGui::GetTime();
+        uint64_t g = ctx->constellation.gen.load();
+        if (g != last_gen) { last_gen = g; hist.emplace_back(now, ctx->constellation.get()); }
+        while (!hist.empty() && (now - hist.front().first > lifetime || hist.size() > 600))
+            hist.pop_front();
+
+        size_t total = 0;
+        if (ImPlot::BeginPlot("##constel", ImVec2(-1, -1), ImPlotFlags_NoLegend | ImPlotFlags_Equal)) {
+            ImPlot::SetupAxes("I", "Q");
+            ImPlot::SetupAxisLimits(ImAxis_X1, -1.6, 1.6, ImPlotCond_Once);
+            ImPlot::SetupAxisLimits(ImAxis_Y1, -1.6, 1.6, ImPlotCond_Once);
+            int bi = 0;
+            for (auto& batch : hist) {
+                const SampleVec& pts = batch.second;
+                if (pts.empty()) { ++bi; continue; }
+                float age = (float)((now - batch.first) / lifetime); // 0 новые .. 1 старые
+                float life = 1.0f - std::clamp(age, 0.0f, 1.0f);
+                ImVec4 fill(0.35f, 0.95f, 0.45f, life * life);             // заливка гаснет быстро
+                ImVec4 outline(0.35f, 0.95f, 0.45f, 0.12f + 0.88f * life); // обводка держится дольше
+                std::vector<float> xs, ys; xs.reserve(pts.size()); ys.reserve(pts.size());
+                for (const auto& p : pts) { xs.push_back(p.real()); ys.push_back(p.imag()); }
+                total += pts.size();
+                ImPlotSpec spec;
+                spec.Marker = ImPlotMarker_Circle;
+                spec.MarkerSize = 2.0f;
+                spec.MarkerFillColor = fill;     // залитая сердцевина (тускнеет)
+                spec.MarkerLineColor = outline;  // обводка (держится дольше -> «контур»)
+                char id[16]; std::snprintf(id, sizeof id, "##b%d", bi++);
+                ImPlot::PlotScatter(id, xs.data(), ys.data(), (int)xs.size(), spec);
             }
-            ImGui::TextDisabled("точек: %zu (OFDM/SC-OFDM)", pts.size());
-        } else {
-            ImGui::TextDisabled("Нет данных. Нужен приём OFDM/SC-OFDM.");
+            ImPlot::EndPlot();
         }
+        if (total) ImGui::TextDisabled("точек: %zu, пачек: %zu (OFDM/SC-OFDM)", total, hist.size());
+        else ImGui::TextDisabled("Нет данных. Нужен приём OFDM/SC-OFDM.");
 #else
         ImGui::TextDisabled("Созвездие недоступно (собрано без ImPlot).");
 #endif

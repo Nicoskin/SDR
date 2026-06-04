@@ -254,7 +254,8 @@ int main(int argc, char** argv) {
             ImPlot::SetupAxes("I", "Q", ImPlotAxisFlags_None, ImPlotAxisFlags_None);
             ImPlot::SetupAxisLimits(ImAxis_X1, -1.0, 1.0, ImPlotCond_Once);
             ImPlot::SetupAxisLimits(ImAxis_Y1, -1.0, 1.0, ImPlotCond_Once);
-            ImPlot::PlotScatter("iq", iqx.data(), iqy.data(), (int)iqx.size());
+            ImPlotSpec sp; sp.Marker = ImPlotMarker_Circle; sp.MarkerSize = 1.5f;
+            ImPlot::PlotScatter("iq", iqx.data(), iqy.data(), (int)iqx.size(), sp);
             ImPlot::EndPlot();
         } else if (iqx.empty()) {
             ImGui::TextDisabled("(нет данных — запустите приём)");
