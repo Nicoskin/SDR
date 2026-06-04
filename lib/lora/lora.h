@@ -45,6 +45,15 @@ private:
     std::vector<cd> up_, down_; // базовые чирпы (sps_)
 
     SampleVec rx_buffer_;
+    double    buf_max_ = 0.0;        // инкрементальный максимум энергии буфера
+
+    // Потоковый автомат демодуляции (без пере-сканирования каждый блок).
+    bool      synced_ = false;
+    long      sync_start_ = 0;       // начало бурста в rx_buffer_
+    int       sync_b_ = 0;           // смещение преамбулы (коррекция тайминга)
+    size_t    sync_decoded_ = 0;     // сколько символов уже декодировано
+    size_t    sync_total_ = ~(size_t)0; // всего символов (после чтения длины)
+    std::vector<uint8_t> sync_bits_; // накопленные биты
 
     // value -> сигнал символа (up-chirp, циклически сдвинутый на value*osr_).
     void appendSymbol(SampleVec& out, int value, double scale) const;

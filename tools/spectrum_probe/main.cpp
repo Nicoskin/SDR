@@ -43,7 +43,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
         return 1;
     }
-    SDL_Window* window = SDL_CreateWindow("SDR Spectrum Probe",
+    SDL_Window* window = SDL_CreateWindow("Spectrum",
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1100, 760,
         (SDL_WindowFlags)(SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI));
     SDL_Renderer* renderer = SDL_CreateRenderer(window, -1,
@@ -69,11 +69,11 @@ int main(int argc, char** argv) {
 
     // --- состояние ---
     RfConfig rf;
-    rf.rx_freq_hz = 2.412e9;        // WiFi-канал 1 по умолчанию
-    rf.tx_freq_hz = 2.412e9;
-    rf.sample_rate_hz = 20e6;       // широкая полоса, чтобы видеть WiFi
-    rf.bandwidth_hz = 18e6;
-    rf.rx_gain_db = 50;
+    rf.rx_freq_hz = 2400e6;         // 2400 МГц
+    rf.tx_freq_hz = 2400e6;
+    rf.sample_rate_hz = 10000e3;    // 10000 кГц
+    rf.bandwidth_hz = 8000e3;       // 8000 кГц
+    rf.rx_gain_db = 35;
     char uri[128]; std::snprintf(uri, sizeof(uri), "%s", "ip:192.168.2.1");
 
     std::unique_ptr<PlutoIO> dev;
@@ -118,7 +118,7 @@ int main(int argc, char** argv) {
         // --- приём + спектр (STFT max-hold, прокрутка в строках/сек) ---
         if (running && dev) {
             SampleVec rx;
-            int n = dev->receive(rx, 262144, 0); // неблокирующе
+            int n = dev->receive(rx, 65536, 0); // неблокирующе, ограниченно (легче по CPU)
             if (n > 0) {
                 double pw = 0;
                 for (int i = 0; i < n; ++i)
@@ -156,11 +156,18 @@ int main(int argc, char** argv) {
         ImGui_ImplSDL2_NewFrame();
         ImGui::NewFrame();
 
-        // ---------- окно настроек ----------
-        ImGui::SetNextWindowPos(ImVec2(10, 10), ImGuiCond_FirstUseEver);
-        ImGui::SetNextWindowSize(ImVec2(360, 740), ImGuiCond_FirstUseEver);
-        ImGui::Begin("Настройки SDR");
-        ImGui::PushItemWidth(130.0f); // узкие поля, чтобы подписи влезали
+        // Раскладка: настройки прижаты к левому краю, спектр — остальное.
+        int winW = 0, winH = 0;
+        SDL_GetWindowSize(window, &winW, &winH);
+        const float leftW = 360.0f;
+        const ImGuiWindowFlags pinFlags =
+            ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse;
+
+        // ---------- окно настроек (слева) ----------
+        ImGui::SetNextWindowPos(ImVec2(0, 0), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(leftW, (float)winH), ImGuiCond_Always);
+        ImGui::Begin("Настройки SDR", nullptr, pinFlags);
+        ImGui::PushItemWidth(150.0f); // узкие поля, чтобы подписи влезали
 
         ImGui::InputText("URI", uri, sizeof(uri));
         ImGui::TextDisabled("usb:X.Y.Z (SoapySDRUtil --find) или ip:192.168.2.1");
@@ -181,7 +188,9 @@ int main(int argc, char** argv) {
             hold.assign(N, -200.0f); acc = 0.0;
             rebuildAxis();
         }
-        ImGui::DragFloatRange2("Чувствительность, дБ", &db_min, &db_max, 1.0f, -180.0f, 10.0f, "мин %.0f", "макс %.0f");
+        ImGui::TextUnformatted("Чувствительность, дБ");
+        ImGui::SetNextItemWidth(-1);
+        ImGui::DragFloatRange2("##sens", &db_min, &db_max, 1.0f, -180.0f, 10.0f, "мин %.0f", "макс %.0f");
 
         // Строки и скорость (ползунок + ручной ввод), макс ~ SR/FFT.
         int hardMax = std::clamp((int)(rf.sample_rate_hz / std::max(1, N)), 10, 6000);
@@ -233,10 +242,10 @@ int main(int argc, char** argv) {
         ImGui::PopItemWidth();
         ImGui::End();
 
-        // ---------- окно спектра ----------
-        ImGui::SetNextWindowPos(ImVec2(380, 10), ImGuiCond_FirstUseEver);
-        ImGui::SetNextWindowSize(ImVec2(700, 740), ImGuiCond_FirstUseEver);
-        ImGui::Begin("Спектр");
+        // ---------- окно спектра (справа, остальное место) ----------
+        ImGui::SetNextWindowPos(ImVec2(leftW, 0), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2((float)winW - leftW, (float)winH), ImGuiCond_Always);
+        ImGui::Begin("Спектр", nullptr, pinFlags);
         if (ImPlot::BeginPlot("Текущий спектр", ImVec2(-1, 240))) {
             ImPlot::SetupAxes("МГц", "дБFS");
             ImPlot::SetupAxisLimits(ImAxis_Y1, -130, 0, ImPlotCond_Once);

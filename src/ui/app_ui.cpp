@@ -555,10 +555,12 @@ void drawSpectrumWindow(AppContext* ctx) {
         int rps = std::clamp(ctx->spectrum.rows_per_sec.load(), 1, hardMax);
         if (sliderInput("Скорость, стр/с##spd", &rps, 1, hardMax)) ctx->spectrum.rows_per_sec = rps;
 
-        // Чувствительность = диапазон дБ цветовой шкалы (строки нормированы: пик = 0).
+        // Чувствительность = диапазон дБ цветовой шкалы (dBFS).
+        ImGui::TextUnformatted("Чувствительность, дБ");
         float dmin = ctx->spectrum.db_min.load();
         float dmax = ctx->spectrum.db_max.load();
-        if (ImGui::DragFloatRange2("Чувствительность, дБ", &dmin, &dmax, 1.0f,
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::DragFloatRange2("##sens", &dmin, &dmax, 1.0f,
                                    -180.0f, 10.0f, "мин %.0f", "макс %.0f")) {
             ctx->spectrum.db_min = dmin;
             ctx->spectrum.db_max = dmax;
@@ -639,7 +641,7 @@ void runGui(AppContext* ctx, RadioController* radio) {
 
     // Окно ~на 20% больше прежнего (1280x800 -> 1536x960).
     SDL_WindowFlags flags = (SDL_WindowFlags)(SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
-    SDL_Window* window = SDL_CreateWindow("SDR Transceiver",
+    SDL_Window* window = SDL_CreateWindow("Chat",
                                           SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                                           1690, 1056, flags);
     if (!window) {

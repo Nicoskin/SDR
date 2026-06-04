@@ -69,6 +69,7 @@ file(GLOB_RECURSE APP_SOURCES CONFIGURE_DEPENDS ${SRC_DIR}/*.cpp)
 file(GLOB_RECURSE LIB_SOURCES CONFIGURE_DEPENDS ${LIB_DIR}/*.cpp)
 
 add_executable(sdr ${APP_SOURCES} ${LIB_SOURCES})
+set_target_properties(sdr PROPERTIES OUTPUT_NAME chat) # бинарник называется chat
 target_include_directories(sdr PRIVATE ${INCLUDE_DIR} ${LIB_DIR})
 target_link_libraries(sdr PRIVATE
     imgui
@@ -112,6 +113,7 @@ if(WITH_IMPLOT)
         ${SRC_DIR}/core/ini.cpp
         ${PROJECT_SOURCE_DIR}/lib/dsp/fft.cpp
     )
+    set_target_properties(spectrum_probe PROPERTIES OUTPUT_NAME spectrum) # бинарник: spectrum
     target_include_directories(spectrum_probe PRIVATE ${INCLUDE_DIR} ${PROJECT_SOURCE_DIR}/lib)
     target_compile_definitions(spectrum_probe PRIVATE SDR_HAVE_IMPLOT=1)
     target_link_libraries(spectrum_probe PRIVATE imgui implot ${SDL2_LIBRARIES})

@@ -226,7 +226,13 @@ void runRadio(AppContext* ctx) {
             const size_t target = 131072; // ~32 мс при 4 МГц
             SampleVec rep;
             rep.reserve(target + tx.size());
-            while (rep.size() < target) rep.insert(rep.end(), tx.begin(), tx.end());
+            int copies = 0;
+            // Любой бурст шлём минимум 2 раза (и добиваем до target) — больше шансов
+            // поймать чистую копию даже для длинных кадров.
+            while ((rep.size() < target || copies < 2) && copies < 200) {
+                rep.insert(rep.end(), tx.begin(), tx.end());
+                ++copies;
+            }
             tx.swap(rep);
         }
         io->transmit(tx);
