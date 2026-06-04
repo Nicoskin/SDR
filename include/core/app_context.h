@@ -3,10 +3,12 @@
 
 #include "core/concurrent_queue.h"
 #include "core/runtime_config.h"
+#include "core/types.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -64,24 +66,28 @@ struct LinkStats {
 
 // Буфер спектрограммы (водопад). Заполняется потоком радио, читается UI.
 struct SpectrumBuffer {
-    std::atomic<bool>  enabled{false};
-    std::atomic<int>   fft_size{128};   // размер FFT (бины спектра)
-    std::atomic<int>   interval_ms{50}; // период строки в простое (без сигнала)
-    std::atomic<bool>  paused{false};
-    std::atomic<float> db_min{-100.0f}; // нижняя граница цветовой шкалы, dBFS (чувствительность)
-    std::atomic<float> db_max{-20.0f};  // верхняя граница, dBFS
-    mutable std::mutex mu;
+    std::atomic<bool>   enabled{false};
+    std::atomic<int>    fft_size{128};     // размер FFT (бины спектра)
+    std::atomic<int>    interval_ms{100};  // период строки в простое (без сигнала), мс
+    std::atomic<bool>   paused{false};
+    std::atomic<float>  db_min{-100.0f};   // нижняя граница цветовой шкалы, dBFS
+    std::atomic<float>  db_max{-20.0f};    // верхняя граница, dBFS
+    std::atomic<int>    rows_target{120};  // сколько строк показывать (высота водопада)
+    std::atomic<int>    rows_per_sec{30};  // скорость прокрутки, строк/с (макс ~ SR/FFT)
+    std::atomic<double> sample_rate{1e6};  // для расчёта макс. скорости/строк
+    mutable std::mutex  mu;
     int bins = 0;
-    int rows = 200;                 // высота водопада (число строк истории)
+    int rows = 120;
     std::vector<float> waterfall;   // rows*bins, строка 0 — новейшая (дБ)
     std::vector<float> latest;      // текущий спектр (дБ), длина bins
 
     void push(const std::vector<float>& row_db) {
         std::lock_guard<std::mutex> l(mu);
         int b = static_cast<int>(row_db.size());
-        if (b != bins) {
-            bins = b;
-            waterfall.assign(static_cast<size_t>(rows) * bins, -120.0f);
+        int rt = std::clamp(rows_target.load(), 2, 6000);
+        if (b != bins || rt != rows) {
+            bins = b; rows = rt;
+            waterfall.assign(static_cast<size_t>(rows) * std::max(1, bins), -120.0f);
         }
         if (bins == 0) return;
         for (int r = rows - 1; r > 0; --r)
@@ -113,6 +119,11 @@ struct AppContext {
 
     LinkStats stats;
     SpectrumBuffer spectrum;
+
+    // Сырой RX-поток для спектра (его обрабатывает ОТДЕЛЬНЫЙ поток, чтобы не
+    // конкурировать с демодуляцией за CPU). Поток радио сюда только копирует.
+    std::mutex         spectrum_in_mu;
+    std::deque<Sample> spectrum_in;
 
     // Снимок конфига для потока радио (копия под локом).
     RuntimeConfig snapshot() const {

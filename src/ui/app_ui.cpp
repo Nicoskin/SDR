@@ -321,6 +321,8 @@ void drawSettingsWindow(AppContext* ctx, RadioController* radio, bool* show_chat
     std::lock_guard<std::mutex> lock(ctx->config_mutex);
     RuntimeConfig& c = ctx->config;
 
+    ImGui::PushItemWidth(130.0f); // узкие поля ввода, чтобы подписи помещались
+
     static const char* roles[]      = {"tx", "rx", "duplex"};
     static const char* phys[]       = {"null", "ofdm", "sc-ofdm", "lora"};
     static const char* transports[] = {"loopback", "udp", "pluto"};
@@ -406,7 +408,7 @@ void drawSettingsWindow(AppContext* ctx, RadioController* radio, bool* show_chat
         if (ImGui::InputInt("SF (5..15)", &c.lora.sf))
             c.lora.sf = std::clamp(c.lora.sf, 5, 15);
         double bw = c.lora.bw_hz / 1e3;
-        if (ImGui::InputDouble("BW, кГц", &bw)) c.lora.bw_hz = bw * 1e3;
+        if (ImGui::InputDouble("BW, кГц", &bw, 1.0, 25.0, "%.0f")) c.lora.bw_hz = bw * 1e3;
         if (ImGui::InputInt("CR (1..4)", &c.lora.cr))
             c.lora.cr = std::clamp(c.lora.cr, 1, 4);
         ImGui::Checkbox("Совместимость с Semtech", &c.lora.semtech_compatible);
@@ -438,21 +440,33 @@ void drawSettingsWindow(AppContext* ctx, RadioController* radio, bool* show_chat
     }
 
     ImGui::Separator();
+    auto pushBtnColor = [](ImVec4 c) {
+        ImGui::PushStyleColor(ImGuiCol_Button, c);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(c.x * 1.2f, c.y * 1.2f, c.z * 1.2f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(c.x * 0.8f, c.y * 0.8f, c.z * 0.8f, 1.0f));
+    };
     if (!radio->active()) {
+        pushBtnColor(ImVec4(0.20f, 0.55f, 0.22f, 1.0f)); // зелёная
         if (ImGui::Button("Открыть чат", ImVec2(-1, 0))) {
             radio->start();
             *show_chat = true;
         }
+        ImGui::PopStyleColor(3);
         ImGui::TextDisabled("Настройте параметры и откройте чат.");
     } else {
+        pushBtnColor(ImVec4(0.20f, 0.55f, 0.22f, 1.0f)); // «Применить» — зелёная
         if (ImGui::Button("Применить (перезапуск радио)", ImVec2(-1, 0))) radio->start();
+        ImGui::PopStyleColor(3);
+        pushBtnColor(ImVec4(0.65f, 0.18f, 0.18f, 1.0f)); // «Остановить» — красная
         if (ImGui::Button("Остановить", ImVec2(-1, 0))) {
             radio->stop();
             *show_chat = false;
         }
+        ImGui::PopStyleColor(3);
         ImGui::TextDisabled("Изменения применяются по «Применить».");
     }
 
+    ImGui::PopItemWidth();
     ImGui::End();
 }
 
@@ -518,11 +532,28 @@ void drawSpectrumWindow(AppContext* ctx) {
         for (int i = 0; i < 4; ++i) if (fftVals[i] == curFft) { idx = i; break; }
         if (enumCombo("Размер FFT", &idx, fftItems, 4)) ctx->spectrum.fft_size = fftVals[idx];
 
-        // Скорость прокрутки водопада (строк в секунду).
-        int interval = ctx->spectrum.interval_ms.load();
-        int fps = interval > 0 ? std::clamp(1000 / interval, 1, 60) : 60;
-        if (ImGui::SliderInt("Скорость прокрутки", &fps, 1, 60, "%d стр/с"))
-            ctx->spectrum.interval_ms = 1000 / std::max(1, fps);
+        // Высота водопада и скорость прокрутки. Максимум обоих ~ SR/FFT (= одна
+        // строка на каждое окно FFT — предельное временное разрешение).
+        double srhz;
+        { std::lock_guard<std::mutex> lk(ctx->config_mutex); srhz = ctx->config.rf.sample_rate_hz; }
+        int fftN = ctx->spectrum.fft_size.load();
+        int hardMax = std::clamp((int)(srhz / std::max(1, fftN)), 10, 6000);
+        // Ползунок + числовой ввод (можно и тянуть, и вписать вручную).
+        auto sliderInput = [](const char* label, int* v, int lo, int hi) -> bool {
+            bool ch = false;
+            ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x * 0.5f);
+            std::string sid = std::string("##s") + label;
+            if (ImGui::SliderInt(sid.c_str(), v, lo, hi)) ch = true;
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(72.0f);
+            if (ImGui::InputInt(label, v, 0, 0)) ch = true;
+            *v = std::clamp(*v, lo, hi);
+            return ch;
+        };
+        int rt = std::clamp(ctx->spectrum.rows_target.load(), 10, hardMax);
+        if (sliderInput("Строк##rows", &rt, 10, hardMax)) ctx->spectrum.rows_target = rt;
+        int rps = std::clamp(ctx->spectrum.rows_per_sec.load(), 1, hardMax);
+        if (sliderInput("Скорость, стр/с##spd", &rps, 1, hardMax)) ctx->spectrum.rows_per_sec = rps;
 
         // Чувствительность = диапазон дБ цветовой шкалы (строки нормированы: пик = 0).
         float dmin = ctx->spectrum.db_min.load();
@@ -558,8 +589,9 @@ void drawSpectrumWindow(AppContext* ctx) {
                               ImPlotFlags_NoLegend | ImPlotFlags_NoMouseText)) {
             ImPlot::SetupAxes("частота, МГц", "время",
                               ImPlotAxisFlags_NoGridLines, ImPlotAxisFlags_NoDecorations);
-            ImPlot::SetupAxisLimits(ImAxis_X1, xlo, xhi, ImPlotCond_Always);
-            ImPlot::SetupAxisLimits(ImAxis_Y1, 0, 1, ImPlotCond_Always);
+            // Once — задаём начальный вид по частоте, но оставляем зум/панораму.
+            ImPlot::SetupAxisLimits(ImAxis_X1, xlo, xhi, ImPlotCond_Once);
+            ImPlot::SetupAxisLimits(ImAxis_Y1, 0, 1, ImPlotCond_Once);
             ImPlot::PlotHeatmap("##wf", wf.data(), rows, bins,
                                 ctx->spectrum.db_min.load(), ctx->spectrum.db_max.load(),
                                 nullptr, ImPlotPoint(xlo, 0), ImPlotPoint(xhi, 1));
@@ -609,7 +641,7 @@ void runGui(AppContext* ctx, RadioController* radio) {
     SDL_WindowFlags flags = (SDL_WindowFlags)(SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
     SDL_Window* window = SDL_CreateWindow("SDR Transceiver",
                                           SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                                          1536, 960, flags);
+                                          1690, 1056, flags);
     if (!window) {
         std::fprintf(stderr, "SDL_CreateWindow error: %s\n", SDL_GetError());
         SDL_Quit();

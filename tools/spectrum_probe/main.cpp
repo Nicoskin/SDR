@@ -36,27 +36,6 @@ bool enumCombo(const char* label, int* cur, const char* const* items, int n) {
     return ch;
 }
 
-// Max-hold спектр блока в dBFS (абсолютные, относительно полной шкалы int16).
-void computeSpectrum(const SampleVec& blk, int N, std::vector<float>& outDb) {
-    outDb.assign(N, -200.0f);
-    auto one = [&](int start) {
-        std::vector<std::complex<double>> win(N, {0.0, 0.0});
-        for (int i = 0; i < N; ++i) {
-            int idx = start + i;
-            if (idx >= 0 && idx < (int)blk.size())
-                win[i] = {blk[idx].real(), blk[idx].imag()};
-        }
-        auto spec = fftshift(fft(win));
-        for (int i = 0; i < N && i < (int)spec.size(); ++i) {
-            float db = (float)(20.0 * std::log10(std::abs(spec[i]) / N / 32768.0 + 1e-12));
-            if (db > outDb[i]) outDb[i] = db;
-        }
-    };
-    bool any = false;
-    for (int start = 0; start + N <= (int)blk.size(); start += N) { one(start); any = true; }
-    if (!any) one(0);
-}
-
 } // namespace
 
 int main(int argc, char** argv) {
@@ -108,15 +87,16 @@ int main(int argc, char** argv) {
     int lb = 0;
 
     int N = fftVals[fftIdx];
-    int rows = 200;
+    int rows_target = 120, rows = 120;          // высота водопада (регулируется)
     std::vector<float> waterfall(rows * N, -120.0f);
     std::vector<float> current(N, -120.0f);
     std::vector<float> freqAxis(N, 0.0f);
+    std::vector<float> hold(N, -200.0f);         // max-hold между строками
+    double acc = 0.0;                            // накопленные отсчёты до строки
     float db_min = -100.0f, db_max = -20.0f;
     bool paused = false;
     double level_dbfs = -120;
-    int scroll_fps = 20; // скорость прокрутки водопада, строк/с
-    auto last_scroll = std::chrono::steady_clock::now();
+    int rows_per_sec = 30;                        // скорость прокрутки, строк/с
 
     auto rebuildAxis = [&]() {
         double f0 = rf.rx_freq_hz / 1e6, span = rf.sample_rate_hz / 1e6;
@@ -135,7 +115,7 @@ int main(int argc, char** argv) {
                 e.window.windowID == SDL_GetWindowID(window)) open = false;
         }
 
-        // --- приём + спектр ---
+        // --- приём + спектр (STFT max-hold, прокрутка в строках/сек) ---
         if (running && dev) {
             SampleVec rx;
             int n = dev->receive(rx, 262144, 0); // неблокирующе
@@ -144,17 +124,29 @@ int main(int argc, char** argv) {
                 for (int i = 0; i < n; ++i)
                     pw += (double)rx[i].real()*rx[i].real() + (double)rx[i].imag()*rx[i].imag();
                 level_dbfs = 20.0 * std::log10(std::sqrt(pw / n) / 32768.0 + 1e-9);
-                std::vector<float> cur;
-                computeSpectrum(rx, N, cur);
-                current = cur;
-                auto now = std::chrono::steady_clock::now();
-                int interval = 1000 / std::max(1, scroll_fps);
-                if (!paused &&
-                    std::chrono::duration_cast<std::chrono::milliseconds>(now - last_scroll).count() >= interval) {
-                    last_scroll = now;
-                    for (int r = rows - 1; r > 0; --r)
-                        std::copy_n(&waterfall[(r - 1) * N], N, &waterfall[r * N]);
-                    std::copy(cur.begin(), cur.end(), waterfall.begin());
+
+                double sr = rf.sample_rate_hz; if (sr <= 0) sr = 1e6;
+                double spr = std::max((double)N, sr / std::max(1, rows_per_sec));
+                auto fold = [&](int start) {
+                    std::vector<std::complex<double>> win(N, {0.0, 0.0});
+                    for (int i = 0; i < N; ++i) { int idx = start + i; if (idx < (int)rx.size()) win[i] = {rx[idx].real(), rx[idx].imag()}; }
+                    auto spec = fftshift(fft(win));
+                    for (int i = 0; i < N; ++i) { float db = (float)(20.0*std::log10(std::abs(spec[i])/N/32768.0 + 1e-12)); if (db > hold[i]) hold[i] = db; }
+                };
+                int last_start = (int)rx.size() - N;
+                if (last_start < 0) { fold(0); acc += rx.size(); }
+                for (int start = 0; start <= last_start; start += N) {
+                    fold(start); acc += N;
+                    if (acc >= spr) {
+                        current = hold;
+                        if (!paused) {
+                            if (rows_target != rows) { rows = std::clamp(rows_target, 10, 6000); waterfall.assign((size_t)rows * N, -120.0f); }
+                            for (int r = rows - 1; r > 0; --r) std::copy_n(&waterfall[(r - 1) * N], N, &waterfall[r * N]);
+                            std::copy(hold.begin(), hold.end(), waterfall.begin());
+                        }
+                        std::fill(hold.begin(), hold.end(), -200.0f);
+                        acc -= spr;
+                    }
                 }
             }
             dev->setGains(rf.rx_gain_db, rf.tx_gain_db); // живое усиление
@@ -168,30 +160,52 @@ int main(int argc, char** argv) {
         ImGui::SetNextWindowPos(ImVec2(10, 10), ImGuiCond_FirstUseEver);
         ImGui::SetNextWindowSize(ImVec2(360, 740), ImGuiCond_FirstUseEver);
         ImGui::Begin("Настройки SDR");
+        ImGui::PushItemWidth(130.0f); // узкие поля, чтобы подписи влезали
 
         ImGui::InputText("URI", uri, sizeof(uri));
-        ImGui::TextDisabled("usb:X.Y.Z (см. SoapySDRUtil --find) или ip:192.168.2.1");
+        ImGui::TextDisabled("usb:X.Y.Z (SoapySDRUtil --find) или ip:192.168.2.1");
 
-        double f = rf.rx_freq_hz / 1e6, sr = rf.sample_rate_hz / 1e6, bw = rf.bandwidth_hz / 1e6;
+        double f = rf.rx_freq_hz / 1e6, srk = rf.sample_rate_hz / 1e3, bwk = rf.bandwidth_hz / 1e3;
         if (ImGui::InputDouble("Частота RX, МГц", &f, 1.0, 10.0, "%.6g")) { rf.rx_freq_hz = rf.tx_freq_hz = f * 1e6; rebuildAxis(); }
-        if (ImGui::InputDouble("Sample rate, МГц", &sr, 1.0, 5.0, "%.6g")) { rf.sample_rate_hz = sr * 1e6; rebuildAxis(); }
-        if (ImGui::InputDouble("Полоса, МГц", &bw, 1.0, 5.0, "%.6g")) rf.bandwidth_hz = bw * 1e6;
-        ImGui::InputDouble("RX gain, дБ", &rf.rx_gain_db, 1.0, 5.0, "%g");
+        if (ImGui::InputDouble("Sample rate, кГц", &srk, 10.0, 100.0, "%.9g")) { rf.sample_rate_hz = srk * 1e3; rebuildAxis(); }
+        if (ImGui::InputDouble("Полоса, кГц", &bwk, 10.0, 100.0, "%.9g")) rf.bandwidth_hz = bwk * 1e3;
+        if (ImGui::InputDouble("RX gain, дБ (0..73)", &rf.rx_gain_db, 1.0, 5.0, "%g"))
+            rf.rx_gain_db = std::clamp(rf.rx_gain_db, 0.0, 73.0);
         enumCombo("Loopback", &lb, lbItems, 3);
 
         if (enumCombo("Размер FFT", &fftIdx, fftItems, 4)) {
             N = fftVals[fftIdx];
-            waterfall.assign(rows * N, -120.0f);
+            waterfall.assign((size_t)rows * N, -120.0f);
             current.assign(N, -120.0f);
             freqAxis.assign(N, 0.0f);
+            hold.assign(N, -200.0f); acc = 0.0;
             rebuildAxis();
         }
         ImGui::DragFloatRange2("Чувствительность, дБ", &db_min, &db_max, 1.0f, -180.0f, 10.0f, "мин %.0f", "макс %.0f");
-        ImGui::SliderInt("Скорость прокрутки", &scroll_fps, 1, 60, "%d стр/с");
+
+        // Строки и скорость (ползунок + ручной ввод), макс ~ SR/FFT.
+        int hardMax = std::clamp((int)(rf.sample_rate_hz / std::max(1, N)), 10, 6000);
+        auto sliderInput = [](const char* label, int* v, int lo, int hi) -> bool {
+            bool ch = false;
+            ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x * 0.5f);
+            std::string sid = std::string("##s") + label;
+            if (ImGui::SliderInt(sid.c_str(), v, lo, hi)) ch = true;
+            ImGui::SameLine(); ImGui::SetNextItemWidth(72.0f);
+            if (ImGui::InputInt(label, v, 0, 0)) ch = true;
+            *v = std::clamp(*v, lo, hi);
+            return ch;
+        };
+        rows_target = std::clamp(rows_target, 10, hardMax);
+        sliderInput("Строк##rows", &rows_target, 10, hardMax);
+        rows_per_sec = std::clamp(rows_per_sec, 1, hardMax);
+        sliderInput("Скорость, стр/с##spd", &rows_per_sec, 1, hardMax);
         ImGui::Checkbox("Пауза водопада", &paused);
 
         ImGui::Separator();
         if (!running) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.55f, 0.22f, 1.0f)); // зелёный
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.26f, 0.70f, 0.28f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.16f, 0.45f, 0.18f, 1.0f));
             if (ImGui::Button("Старт", ImVec2(-1, 0))) {
                 rf.pluto_uri = uri;
                 rf.pluto_loopback = lb;
@@ -199,8 +213,13 @@ int main(int argc, char** argv) {
                 if (dev->open()) { running = true; status = dev->info(); }
                 else { status = "ОШИБКА: " + dev->lastError(); dev.reset(); }
             }
+            ImGui::PopStyleColor(3);
         } else {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.65f, 0.18f, 0.18f, 1.0f)); // красный
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.80f, 0.24f, 0.24f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.50f, 0.14f, 0.14f, 1.0f));
             if (ImGui::Button("Стоп", ImVec2(-1, 0))) { dev->close(); dev.reset(); running = false; status = "остановлено"; }
+            ImGui::PopStyleColor(3);
         }
 
         ImGui::Separator();
@@ -211,6 +230,7 @@ int main(int argc, char** argv) {
             if (level_dbfs < -90) ImGui::TextColored(ImVec4(1,0.8f,0.3f,1), "очень низкий — нет сигнала/антенны?");
             ImGui::TextDisabled("loopback>0 отключает антенну (видно только свой TX)");
         }
+        ImGui::PopItemWidth();
         ImGui::End();
 
         // ---------- окно спектра ----------
@@ -223,14 +243,20 @@ int main(int argc, char** argv) {
             ImPlot::PlotLine("RX", freqAxis.data(), current.data(), N);
             ImPlot::EndPlot();
         }
-        // Палитра «радуга»: слабые — синие, сильные — красные.
+        // Палитра «радуга» + ось частоты (МГц), линии краёв полосы.
+        double f0 = rf.rx_freq_hz / 1e6, span = rf.sample_rate_hz / 1e6, bwm = rf.bandwidth_hz / 1e6;
+        double xlo = f0 - span / 2, xhi = f0 + span / 2;
         ImPlot::PushColormap(ImPlotColormap_Jet);
         if (ImPlot::BeginPlot("Водопад", ImVec2(-1, -1),
                               ImPlotFlags_NoLegend | ImPlotFlags_NoMouseText)) {
-            ImPlot::SetupAxes("частота", "время",
-                              ImPlotAxisFlags_NoDecorations, ImPlotAxisFlags_NoDecorations);
+            ImPlot::SetupAxes("частота, МГц", "время",
+                              ImPlotAxisFlags_NoGridLines, ImPlotAxisFlags_NoDecorations);
+            ImPlot::SetupAxisLimits(ImAxis_X1, xlo, xhi, ImPlotCond_Once);
+            ImPlot::SetupAxisLimits(ImAxis_Y1, 0, 1, ImPlotCond_Once);
             ImPlot::PlotHeatmap("##wf", waterfall.data(), rows, N, db_min, db_max, nullptr,
-                                ImPlotPoint(0, 0), ImPlotPoint(1, 1));
+                                ImPlotPoint(xlo, 0), ImPlotPoint(xhi, 1));
+            double edges[2] = {f0 - bwm / 2, f0 + bwm / 2};
+            ImPlot::PlotInfLines("полоса", edges, 2);
             ImPlot::EndPlot();
         }
         ImPlot::PopColormap();

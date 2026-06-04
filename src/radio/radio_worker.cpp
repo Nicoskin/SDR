@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace sdr {
@@ -49,41 +50,43 @@ std::vector<float> rowDb(const SampleVec& s, int start, int N) {
     return db;
 }
 
-// Живой спектр с MAX-HOLD: FFT всех окон блока, удержание максимума по бинам;
-// раз в interval_ms нормируем к пику и выталкиваем одну строку. Так короткие
-// бурсты (WiFi, наш OFDM-пакет) не теряются между тиками, а CPU/водопад не флудят
-// (тяжёлые — только пуши, а их по-прежнему ~interval).
+// Живой спектр с MAX-HOLD: FFT всех окон блока, удержание максимума по бинам.
+// Строка выталкивается каждые samples_per_row отсчётов сигнала, где
+// samples_per_row = sample_rate / rows_per_sec. То есть скорость прокрутки
+// задаётся в строках/сек относительно сигнала (макс ~ SR/FFT = одна строка/окно).
 void pushSpectrumLive(AppContext* ctx, const SampleVec& rx) {
     auto& sb = ctx->spectrum;
     if (!sb.enabled.load() || sb.paused.load() || rx.empty()) return;
     int N = sb.fft_size.load();
     if (N < 32) N = 32;
 
+    double sr = sb.sample_rate.load();
+    if (sr <= 0) sr = 1e6;
+    int rps = std::clamp(sb.rows_per_sec.load(), 1, 100000);
+    double samples_per_row = std::max((double)N, sr / rps); // не чаще одной строки на окно
+
     static std::vector<float> hold;
     static int hold_n = 0;
-    if (hold_n != N) { hold.assign(N, -200.0f); hold_n = N; }
+    static double acc = 0.0;
+    if (hold_n != N) { hold.assign(N, -200.0f); hold_n = N; acc = 0; }
 
-    bool any = false;
-    for (int start = 0; start + N <= static_cast<int>(rx.size()); start += N) {
+    auto fold = [&](int start) {
         auto db = rowDb(rx, start, N);
         for (int i = 0; i < N; ++i) hold[i] = std::max(hold[i], db[i]);
-        any = true;
-    }
-    if (!any) { // блок короче N
-        auto db = rowDb(rx, 0, N);
-        for (int i = 0; i < N; ++i) hold[i] = std::max(hold[i], db[i]);
-    }
+    };
 
-    using namespace std::chrono;
-    static steady_clock::time_point last = steady_clock::now() - seconds(1);
-    auto now = steady_clock::now();
-    if (duration_cast<milliseconds>(now - last).count() < sb.interval_ms.load()) return;
-    last = now;
-
-    // Выталкиваем удержанный максимум в АБСОЛЮТНЫХ dBFS (без нормировки) — так
-    // цветовая шкала Jet работает корректно: слабое (низкий dBFS) синее, сильное красное.
-    sb.push(hold);
-    std::fill(hold.begin(), hold.end(), -200.0f); // сброс удержания
+    int last_start = (int)rx.size() - N;
+    if (last_start < 0) { fold(0); acc += rx.size(); }
+    for (int start = 0; start <= last_start; start += N) {
+        fold(start);
+        acc += N;
+        if (acc >= samples_per_row) {
+            sb.push(hold); // абсолютные dBFS, без нормировки -> Jet красит верно
+            std::fill(hold.begin(), hold.end(), -200.0f);
+            acc -= samples_per_row;
+        }
+    }
+    return;
 }
 
 // Медленная прокрутка шумового пола в простое (водопад «жив» без сигнала).
@@ -100,6 +103,32 @@ void pushSpectrumIdle(AppContext* ctx) {
     std::vector<float> db(N);
     for (auto& v : db) v = -100.0f + static_cast<float>(std::rand() % 6); // шумовой пол dBFS
     sb.push(db);
+}
+
+// Отдельный поток спектра: тянет сырой RX из ctx->spectrum_in и считает водопад.
+// Так тяжёлые FFT не задерживают демодуляцию в потоке радио.
+void runSpectrum(AppContext* ctx) {
+    using namespace std::chrono;
+    auto last_data = steady_clock::now() - seconds(1);
+    while (ctx->running.load() && ctx->radio_run.load()) {
+        SampleVec chunk;
+        {
+            std::lock_guard<std::mutex> l(ctx->spectrum_in_mu);
+            size_t take = std::min(ctx->spectrum_in.size(), (size_t)65536);
+            if (take > 0) {
+                chunk.assign(ctx->spectrum_in.begin(), ctx->spectrum_in.begin() + take);
+                ctx->spectrum_in.erase(ctx->spectrum_in.begin(), ctx->spectrum_in.begin() + take);
+            }
+        }
+        if (!chunk.empty()) {
+            pushSpectrumLive(ctx, chunk);
+            last_data = steady_clock::now();
+        } else {
+            if (duration_cast<milliseconds>(steady_clock::now() - last_data).count() > 200)
+                pushSpectrumIdle(ctx);
+            std::this_thread::sleep_for(milliseconds(8));
+        }
+    }
 }
 
 // Сохранение принятого файла в downloads/ (имя обрезается до basename).
@@ -172,6 +201,7 @@ void runRadio(AppContext* ctx) {
     ctx->stats.rx_level_db = -120.0;
     ctx->stats.rx_sps = 0.0;
     ctx->spectrum.enabled = true; // спектр активен, пока работает радио
+    ctx->spectrum.sample_rate = cfg.rf.sample_rate_hz;
 
     pushSystem(ctx, std::string("Радио запущено: transport=") + io->name() +
                         ", phy=" + phy->name() +
@@ -220,6 +250,8 @@ void runRadio(AppContext* ctx) {
     uint64_t total_rx_bits = 0;
     uint64_t samples_in_window = 0;
 
+    std::thread spec_thread(runSpectrum, ctx); // спектр — в своём потоке
+
     while (ctx->running.load() && ctx->radio_run.load()) {
         long long now = nowMs();
 
@@ -245,7 +277,15 @@ void runRadio(AppContext* ctx) {
         int rx_timeout = ctx->spectrum.enabled.load() ? 20 : 100;
         int n = io->receive(rx, rx_chunk, rx_timeout);
         if (n > 0) {
-            pushSpectrumLive(ctx, rx); // живой спектр (throttled), без флуда
+            // Спектр считается в ОТДЕЛЬНОМ потоке — сюда только копируем RX.
+            if (ctx->spectrum.enabled.load()) {
+                std::lock_guard<std::mutex> l(ctx->spectrum_in_mu);
+                ctx->spectrum_in.insert(ctx->spectrum_in.end(), rx.begin(), rx.end());
+                size_t cap = (size_t)std::max(1.0, cfg.rf.sample_rate_hz * 2.0); // ~2 c
+                if (ctx->spectrum_in.size() > cap)
+                    ctx->spectrum_in.erase(ctx->spectrum_in.begin(),
+                                           ctx->spectrum_in.begin() + (ctx->spectrum_in.size() - cap));
+            }
             last_rx = std::chrono::steady_clock::now();
 
             // Диагностика SDR: уровень RX (RMS) и темп отсчётов.
@@ -291,11 +331,10 @@ void runRadio(AppContext* ctx) {
             }
         }
 
-        // 2b. В простое (нет сигнала) — медленная прокрутка шумового пола.
+        // 2b. Диагностика простоя (прокрутку спектра ведёт отдельный поток).
         {
             auto idle_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                std::chrono::steady_clock::now() - last_rx).count();
-            if (idle_ms > 200) pushSpectrumIdle(ctx);
             if (idle_ms > 1000) {            // транспорт перестал отдавать данные
                 ctx->stats.rx_streaming = false;
                 ctx->stats.rx_level_db = -120.0;
@@ -332,6 +371,11 @@ void runRadio(AppContext* ctx) {
 
     ctx->stats.link_up = false;
     ctx->spectrum.enabled = false;
+    if (spec_thread.joinable()) spec_thread.join(); // дождаться поток спектра
+    {
+        std::lock_guard<std::mutex> l(ctx->spectrum_in_mu);
+        ctx->spectrum_in.clear();
+    }
     io->close();
 }
 
