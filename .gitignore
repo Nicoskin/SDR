@@ -2,3 +2,8 @@
 /build-*
 .claude
 /.claude-*
+
+# IQ-записи (крупные бинарники) и принятые файлы
+*.iq
+/fm_capture.txt
+/downloads

@@ -1,98 +1,151 @@
 # SDR — Модульный приёмопередатчик
 
-Модульный приёмопередатчик для ADALM-Pluto+ с GUI-чатом (ImGui), спектрограммой
-и сменными физическими уровнями (OFDM / SC-OFDM / LoRa). Сборка — WSL Ubuntu.
+Учебный программно-определяемый радиокомплекс для **ADALM-Pluto+**. Включает
+GUI-чат со сменными физическими уровнями (OFDM / LoRa), шифрованием и надёжной
+доставкой (ARQ), а также отдельные приложения: анализатор спектра и
+**FM-радиоприёмник с декодированием RDS**. Сборка и запуск — WSL Ubuntu (GUI
+через WSLg, звук через PulseAudio).
+
+## Приложения
+
+| Бинарник | Назначение |
+|----------|-----------|
+| `chat`     | GUI-чат: OFDM/LoRa, транспорт loopback/UDP/Pluto, шифр (нет/XOR/AES-128), MAC+ARQ, передача файлов, водопад-спектр |
+| `spectrum` | Диагностический анализатор спектра (линия dBFS + водопад) — проверить, что Pluto принимает |
+| `fm`       | FM-радиоприёмник (WBFM моно) со звуком (SDL_audio) и **живым RDS** (имя станции + радиотекст) |
+| `rds_decode` | Офлайн-декодер RDS из записи IQ (`fm_capture.iq`); есть самотест `selftest` |
+
+## Возможности
+
+- **PHY**: OFDM (порт LTE-подобного, PSS/SSS Zadoff-Chu, пилоты, частотная синхра,
+  QPSK/16/64-QAM, рантайм-параметры `N_FFT`/CP/cell_id) и **LoRa CSS** (преамбула
+  up-chirp, sync word, SFD, явный заголовок с CRC, верификация sync word).
+- **Транспорт**: `loopback` (в памяти), `udp` (два окна на одном ПК без эфира),
+  `pluto` (реальный эфир, полный дуплекс; есть RX-only режим для приёмника).
+- **MAC**: нумерация, ACK, ретрансмиты (selective-repeat), дедуп, фрагментация
+  крупных сообщений/файлов.
+- **Шифрование** (без внешних либ): XOR-гамма и AES-128-CTR (сверен с FIPS-197).
+- **FM + RDS**: ЧМ-демодуляция со звуком, выбор частоты/полосы/усиления, спектр
+  для поиска станций, декодер RDS (PS — имя станции, RT — радиотекст, PI-код).
 
 ## Архитектура
 
 ```
-UI (ImGui+ImPlot)  <->  очереди  <->  Radio worker
-                                          │
-                          ┌───────────────┼────────────────┐
-                          │ IPhy          │ ISampleIO       │
-                          │ NullPhy       │ LoopbackIO      │
-                          │ OfdmPhy*      │ UdpIO*          │
-                          │ ScOfdmPhy*    │ PlutoIO*        │
-                          │ LoraPhy*      │ (*следующие этапы)
+        UI (ImGui + ImPlot + SDL2)
+                  │  очереди / атомики
+                  ▼
+            Radio worker (поток)
+              │            │
+        IPhy  │            │  ISampleIO
+   ───────────┼─────       ┼───────────────
+   NullPhy    │            │  LoopbackIO
+   OfdmPhy    │  MAC+ARQ   │  UdpIO
+   LoraPhy    │  + crypto  │  PlutoIO (SoapySDR)
 ```
 
-Все параметры (частота, полоса, модуляция, шифрование, режим) — в `RuntimeConfig`,
-который грузится из INI-файла и редактируется в GUI в рантайме (замена compile-time
-`#define`).
+Все параметры собраны в `RuntimeConfig` — грузится из INI и редактируется в GUI в
+рантайме (вместо compile-time `#define`).
 
 ## Структура
 
 | Путь | Назначение |
 |------|-----------|
 | `include/core`, `src/core` | RuntimeConfig, INI-парсер, очереди, AppContext |
-| `include/phy`, `src/phy` | интерфейс `IPhy` и реализации (пока `NullPhy`) |
-| `include/transport`, `src/transport` | интерфейс `ISampleIO` и реализации (пока `LoopbackIO`) |
-| `include/radio`, `src/radio` | поток радио (приём/передача, метрики) |
-| `include/ui`, `src/ui` | GUI (чат, настройки, статус/спектр) |
-| `lib/` | DSP-модули (OFDM/QAM/LoRa) — добавляются на этапах 2/5 |
-| `config/default.ini` | конфиг по умолчанию |
-| `thirdparty/` | сабмодули: SoapySDR, libiio, libad9361, SoapyPlutoSDR, imgui, implot |
+| `include/phy`, `src/phy`   | интерфейс `IPhy` + `OfdmPhy` / `LoraPhy` / `NullPhy` |
+| `include/transport`, `src/transport` | `ISampleIO` + `LoopbackIO` / `UdpIO` / `PlutoIO` |
+| `include/mac`, `src/mac`   | MAC-уровень: ARQ, фрагментация |
+| `include/radio`, `src/radio` | поток радио (приём/передача, метрики, спектр) |
+| `include/ui`, `src/ui`     | GUI чата (настройки, чат, статус, спектр) |
+| `lib/`                     | DSP: `dsp` (FFT), `qam`, `ofdm`, `lora`, `framing`, `crypto`, `rds` |
+| `tools/`                   | отдельные приложения: `spectrum_probe`, `fm_radio`, `rds_decode` |
+| `tests/`                   | автономные тесты (`lora_test`, `rds_lib_test`) |
+| `config/default.ini`       | конфиг по умолчанию |
+| `thirdparty/`              | сабмодули: SoapySDR, libiio, libad9361, SoapyPlutoSDR, imgui, implot |
 
 ## Сборка (WSL Ubuntu)
 
 ```bash
 git submodule update --init --recursive
-# зависимости: см. процедуру из репозитория sdrLessons (SoapySDR -> libiio ->
-# libad9361 -> SoapyPlutoSDR), плюс apt: build-essential cmake libsdl2-dev
-# libgl1-mesa-dev libglew-dev libfftw3-dev
+# apt: build-essential cmake g++ libsdl2-dev libgl1-mesa-dev libglew-dev \
+#      libfftw3-dev libusb-1.0-0-dev libaio-dev libxml2-dev pkg-config
+# SoapySDR/libiio/libad9361/SoapyPlutoSDR — собрать из thirdparty (порядок как в sdrLessons)
 
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j8
+cmake --build build -j$(nproc)
 ```
 
-SoapySDR и FFTW3 подключаются автоматически, если установлены (для этапа 1 не
-обязательны). Если сборка ImPlot конфликтует с ImGui — соберите с `-DWITH_IMPLOT=OFF`.
+SoapySDR и FFTW3 подключаются автоматически, если найдены. ImPlot-приложения
+(`spectrum`, `fm`) собираются при `-DWITH_IMPLOT=ON` (по умолчанию). Бинарники —
+в `build/` (`chat`, `spectrum`, `fm`, `rds_decode`).
 
 ## Запуск
 
+### Чат
+
 ```bash
-./build/sdr                                  # дефолты из config/default.ini (loopback)
-./build/sdr config/default.ini               # явный конфиг
-./build/sdr transport=pluto rf.pluto_uri=usb:1.4.5 chat.nickname=alice
+./build/chat                                   # дефолты (loopback) из config/default.ini
+# два окна на одном ПК без эфира (UDP), порты rx/tx зеркальны:
+./build/chat transport=udp phy=ofdm udp.rx_port=52000 udp.tx_port=52001 chat.nickname=alice crypto.type=aes crypto.key=secret
+./build/chat transport=udp phy=ofdm udp.rx_port=52001 udp.tx_port=52000 chat.nickname=bob   crypto.type=aes crypto.key=secret
+# реальный эфир (одна Pluto, цифровой внутренний loopback — без кабеля):
+./build/chat transport=pluto phy=lora rf.pluto_uri=ip:192.168.2.1 rf.pluto_loopback=1 \
+  rf.sample_rate_hz=1e6 rf.tx_freq_hz=2.4e9 rf.rx_freq_hz=2.4e9
 ```
 
-### Диалог двух экземпляров без эфира (UDP)
+В GUI: задать параметры → «Открыть чат». Шифр и ключ должны совпадать у обоих.
+Одна Pluto не открывается двумя процессами одновременно — для двух абонентов
+используйте UDP либо две Pluto.
 
-Окно 1 (Алиса) и окно 2 (Боб) на одном ПК — порты rx/tx зеркальны:
+### FM-радио с RDS
+
 ```bash
-./build/sdr transport=udp phy=ofdm udp.rx_port=52000 udp.tx_port=52001 chat.nickname=alice crypto.type=aes crypto.key=secret
-./build/sdr transport=udp phy=ofdm udp.rx_port=52001 udp.tx_port=52000 chat.nickname=bob   crypto.type=aes crypto.key=secret
+./build/fm
 ```
-В GUI: задайте параметры (или секцию UDP), нажмите «Открыть чат». Шифрование и
-ключ должны совпадать у обоих. Галочка «Спектрограмма» в окне чата включает
-водопад и показывает скорость.
+«Старт» → выбрать станцию по спектру (обзор Fs до 5 МГц) → «Настроиться». Для
+прослушивания Fs = 2.4 МГц, «Слышимая полоса» ≥180 кГц. Звук идёт в Windows через
+WSLg/PulseAudio. У станций с RDS слева появятся **имя станции (PS)** и
+**радиотекст (RT)**.
 
-`transport=loopback` + `phy=null|ofdm` — одиночная петля (сообщение возвращается
-себе же эхом) для проверки конвейера без второго экземпляра.
+> FM-вещание 88–108 МГц ниже штатного диапазона Pluto (325 МГц) — нужна прошивка
+> с разблокированным диапазоном 70 МГц–6 ГГц.
 
-### Реальный эфир на ADALM-Pluto+ (этап 4)
+### Анализатор спектра
 
-Подключение Pluto к WSL:
-- **По USB**: в Windows-PowerShell (админ) проброс через usbipd:
-  `winget install usbipd`, затем `usbipd list`, `usbipd bind --busid X-Y`,
-  `usbipd attach --wsl --busid X-Y`. Проверка в WSL: `iio_info -s` и `SoapySDRUtil --find`.
-- **По IP** (проще): Pluto как сетевое устройство — uri `ip:192.168.2.1`.
-
-Запуск (одна Pluto+, петля TX→RX по эфиру/кабелю, TX и RX на одной частоте):
 ```bash
-./build/sdr transport=pluto phy=ofdm rf.pluto_uri=ip:192.168.2.1 \
-  rf.tx_freq_hz=2400000000 rf.rx_freq_hz=2400000000 chat.nickname=me
+./build/spectrum            # настройки SDR + спектр (для проверки приёма)
 ```
-Два ПК с двумя Pluto: у каждого `rf.tx_freq_hz`=частота передачи, `rf.rx_freq_hz`=
-частота приёма соседа (зеркально). Частоту/полосу/усиление можно менять в GUI.
-Драйвер `plutosdr` должен быть в `SoapySDRUtil --find` (ставится из сабмодуля
-`thirdparty/SoapyPlutoSDR`).
 
-## Статус (этапы)
+### Офлайн-декодер RDS
 
-- [x] Этап 1 — каркас: RuntimeConfig+INI, GUI, `IPhy`/`ISampleIO`, LoopbackIO, NullPhy
-- [x] Этап 2 — порт OFDM в `lib/` (fft, qam, PSS/SSS/пилоты, ofdm mod/demod, freq sync) под `OfdmParams`; `OfdmPhy` + `SlotFramer` (длина+CRC32). Round-trip BER=0 на loopback @128/QPSK
-- [x] Этап 3 — MAC+ARQ (seq/ACK/ретрансмит/дедуп), шифрование (XOR + AES-128-CTR, без внешних либ, AES сверен с FIPS-197), `UdpIO` (диалог двух экземпляров без эфира), спектрограмма-водопад (ImPlot) + скорость в окне чата. Сквозной тест UDP+OFDM+MAC+AES+ARQ — PASS
-- [x] Этап 4 — `PlutoIO` (SoapySDR, полный дуплекс TX/RX через поток-насос, CS16, OFDM-масштаб 2^14 пишется напрямую в int16). Графа ошибок проверена (нет устройства → понятное сообщение, без падения). Требует подключённой Pluto+ для эфирного теста.
-- [x] Этап 5 — LoRa (CSS): `lib/lora` (преамбула up-chirp, sync word, SFD down-chirp, символы=циклически сдвинутые чирпы по SF бит, CRC16) + `LoraPhy`. Несовместим с Semtech (свой sync, без whitening/interleaving/Hamming). Round-trip и сквозной чат (MAC+AES+ARQ) — PASS
-- [ ] Этап 6 — SC-OFDM и MIMO 2x2
+```bash
+./build/rds_decode fm_capture.iq   # декод записи (кнопка «Записать IQ» в приложении fm)
+./build/rds_decode selftest        # самопроверка декодера на синтетике
+```
+
+## Подключение Pluto к WSL
+
+- **По IP** (проще): Pluto как сетевой гаджет — uri `ip:192.168.2.1`.
+- **По USB**: в Windows-PowerShell (админ) через usbipd: `usbipd list`,
+  `usbipd bind --busid X-Y`, `usbipd attach --wsl --busid X-Y`. Проверка в WSL:
+  `SoapySDRUtil --find`.
+
+## Тесты
+
+```bash
+# LoRa (round-trip, чанки, шум, CFO, гейт, дележ потока):
+g++ -std=c++17 -O2 -I include -I lib tests/lora_test.cpp lib/lora/lora.cpp lib/dsp/fft.cpp -o /tmp/lora_test && /tmp/lora_test
+# Потоковый RDS на записи:
+g++ -std=c++17 -O2 -I include -I lib tests/rds_lib_test.cpp lib/rds/rds.cpp -o /tmp/rlt && /tmp/rlt fm_capture.iq
+```
+
+## Статус
+
+- [x] Каркас: RuntimeConfig+INI, GUI, интерфейсы `IPhy`/`ISampleIO`
+- [x] OFDM (порт в `lib/`, `OfdmPhy`, фреймер длина+CRC32)
+- [x] MAC+ARQ (selective-repeat, фрагментация), шифр XOR/AES-128-CTR
+- [x] Транспорты: loopback, UDP, Pluto (SoapySDR, RX-only режим)
+- [x] LoRa CSS (`lib/lora`, `LoraPhy`, явный заголовок+CRC, верификация sync word)
+- [x] FM-радио со звуком + **RDS** (PS/RT/PI), офлайн-декодер `rds_decode`
+- [ ] Джаммер (глушилка — TX шума/тона по полосе)
+- [ ] SC-OFDM и MIMO 2×2
+- [ ] FEC (свёрточный код + Витерби)

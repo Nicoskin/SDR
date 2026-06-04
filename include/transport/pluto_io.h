@@ -20,7 +20,9 @@ namespace sdr {
 // Реальная реализация компилируется только при наличии SoapySDR (SDR_HAVE_SOAPY).
 class PlutoIO : public ISampleIO {
 public:
-    explicit PlutoIO(const RfConfig& rf) : rf_(rf) {}
+    // rx_only=true: не поднимать TX-поток (приёмник не излучает; нужно для FM и
+    // снимает нагрузку/нестабильность на высоких Fs).
+    explicit PlutoIO(const RfConfig& rf, bool rx_only = false) : rf_(rf), rx_only_(rx_only) {}
     ~PlutoIO() override { close(); }
 
     bool open() override;
@@ -38,6 +40,7 @@ private:
     void pump();
 
     RfConfig rf_;
+    bool     rx_only_ = false;
     void*    dev_ = nullptr;
     void*    rx_  = nullptr;
     void*    tx_  = nullptr;

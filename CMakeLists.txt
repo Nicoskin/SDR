@@ -126,3 +126,36 @@ if(WITH_IMPLOT)
         target_link_libraries(spectrum_probe PRIVATE OpenMP::OpenMP_CXX)
     endif()
 endif()
+
+# ---- Приложение: FM-радиоприёмник (fm_radio) -----------------------------
+# Приём WBFM-вещания + воспроизведение звука (SDL_audio). Спектр RF — ImPlot.
+if(WITH_IMPLOT)
+    add_executable(fm_radio
+        tools/fm_radio/main.cpp
+        ${SRC_DIR}/transport/pluto_io.cpp
+        ${SRC_DIR}/core/runtime_config.cpp
+        ${SRC_DIR}/core/ini.cpp
+        ${PROJECT_SOURCE_DIR}/lib/dsp/fft.cpp
+        ${PROJECT_SOURCE_DIR}/lib/rds/rds.cpp
+    )
+    set_target_properties(fm_radio PROPERTIES OUTPUT_NAME fm) # бинарник: fm
+    target_include_directories(fm_radio PRIVATE ${INCLUDE_DIR} ${PROJECT_SOURCE_DIR}/lib)
+    target_compile_definitions(fm_radio PRIVATE SDR_HAVE_IMPLOT=1)
+    target_link_libraries(fm_radio PRIVATE imgui implot ${SDL2_LIBRARIES})
+    if(SoapySDR_FOUND)
+        target_compile_definitions(fm_radio PRIVATE SDR_HAVE_SOAPY=1)
+        target_link_libraries(fm_radio PRIVATE ${SoapySDR_LIBRARIES})
+        target_include_directories(fm_radio PRIVATE ${SoapySDR_INCLUDE_DIRS})
+    endif()
+    if(OpenMP_CXX_FOUND)
+        target_link_libraries(fm_radio PRIVATE OpenMP::OpenMP_CXX)
+    endif()
+endif()
+
+# ---- Офлайн RDS-декодер (rds_decode) -------------------------------------
+# Консольный инструмент: читает fm_capture.iq и декодирует RDS. Без GUI/SDR.
+add_executable(rds_decode
+    tools/rds_decode/main.cpp
+    ${PROJECT_SOURCE_DIR}/lib/dsp/fft.cpp
+)
+target_include_directories(rds_decode PRIVATE ${INCLUDE_DIR} ${PROJECT_SOURCE_DIR}/lib)

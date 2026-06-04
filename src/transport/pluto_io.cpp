@@ -49,8 +49,10 @@ bool PlutoIO::open() {
 
     size_t channels[1] = {0};
     SoapySDRStream* rx = SoapySDRDevice_setupStream(d, SOAPY_SDR_RX, SOAPY_SDR_CS16, channels, 1, nullptr);
-    SoapySDRStream* tx = SoapySDRDevice_setupStream(d, SOAPY_SDR_TX, SOAPY_SDR_CS16, channels, 1, nullptr);
-    if (rx == nullptr || tx == nullptr) {
+    // TX-поток только если не RX-only (приёмник FM не излучает).
+    SoapySDRStream* tx = rx_only_ ? nullptr
+        : SoapySDRDevice_setupStream(d, SOAPY_SDR_TX, SOAPY_SDR_CS16, channels, 1, nullptr);
+    if (rx == nullptr || (!rx_only_ && tx == nullptr)) {
         err_ = std::string("setupStream: ") + SoapySDRDevice_lastError();
         SoapySDRDevice_unmake(d);
         return false;
@@ -58,7 +60,7 @@ bool PlutoIO::open() {
 
     mtu_ = SoapySDRDevice_getStreamMTU(d, rx);
     SoapySDRDevice_activateStream(d, rx, 0, 0, 0);
-    SoapySDRDevice_activateStream(d, tx, 0, 0, 0);
+    if (tx) SoapySDRDevice_activateStream(d, tx, 0, 0, 0);
 
     // Читаем фактические значения с устройства (подтверждение, что приняты).
     double aSr  = SoapySDRDevice_getSampleRate(d, SOAPY_SDR_RX, ch);
@@ -129,6 +131,8 @@ void PlutoIO::pump() {
             }
             rx_cv_.notify_all();
         }
+
+        if (!tx_) continue; // RX-only: передачи нет
 
         // --- передача: данные чата если есть, иначе НУЛИ ---
         // Поток TX держим непрерывным, чтобы буфер не опустошался (underflow):
