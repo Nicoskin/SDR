@@ -152,6 +152,29 @@ if(WITH_IMPLOT)
     endif()
 endif()
 
+# ---- Приложение: Джаммер (jammer) ----------------------------------------
+# Генератор помех (шум/тон/свип/много тонов) для УЧЕБНОГО стенда. ImPlot — спектр.
+if(WITH_IMPLOT)
+    add_executable(jammer
+        tools/jammer/main.cpp
+        ${SRC_DIR}/transport/pluto_io.cpp
+        ${SRC_DIR}/core/runtime_config.cpp
+        ${SRC_DIR}/core/ini.cpp
+        ${PROJECT_SOURCE_DIR}/lib/dsp/fft.cpp
+    )
+    target_include_directories(jammer PRIVATE ${INCLUDE_DIR} ${PROJECT_SOURCE_DIR}/lib)
+    target_compile_definitions(jammer PRIVATE SDR_HAVE_IMPLOT=1)
+    target_link_libraries(jammer PRIVATE imgui implot ${SDL2_LIBRARIES})
+    if(SoapySDR_FOUND)
+        target_compile_definitions(jammer PRIVATE SDR_HAVE_SOAPY=1)
+        target_link_libraries(jammer PRIVATE ${SoapySDR_LIBRARIES})
+        target_include_directories(jammer PRIVATE ${SoapySDR_INCLUDE_DIRS})
+    endif()
+    if(OpenMP_CXX_FOUND)
+        target_link_libraries(jammer PRIVATE OpenMP::OpenMP_CXX)
+    endif()
+endif()
+
 # ---- Офлайн RDS-декодер (rds_decode) -------------------------------------
 # Консольный инструмент: читает fm_capture.iq и декодирует RDS. Без GUI/SDR.
 add_executable(rds_decode

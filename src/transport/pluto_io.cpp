@@ -48,18 +48,18 @@ bool PlutoIO::open() {
     SoapySDRDevice_setGain(d, SOAPY_SDR_TX, ch, rf_.tx_gain_db);
 
     size_t channels[1] = {0};
-    SoapySDRStream* rx = SoapySDRDevice_setupStream(d, SOAPY_SDR_RX, SOAPY_SDR_CS16, channels, 1, nullptr);
-    // TX-поток только если не RX-only (приёмник FM не излучает).
+    SoapySDRStream* rx = tx_only_ ? nullptr
+        : SoapySDRDevice_setupStream(d, SOAPY_SDR_RX, SOAPY_SDR_CS16, channels, 1, nullptr);
     SoapySDRStream* tx = rx_only_ ? nullptr
         : SoapySDRDevice_setupStream(d, SOAPY_SDR_TX, SOAPY_SDR_CS16, channels, 1, nullptr);
-    if (rx == nullptr || (!rx_only_ && tx == nullptr)) {
+    if ((!tx_only_ && rx == nullptr) || (!rx_only_ && tx == nullptr)) {
         err_ = std::string("setupStream: ") + SoapySDRDevice_lastError();
         SoapySDRDevice_unmake(d);
         return false;
     }
 
-    mtu_ = SoapySDRDevice_getStreamMTU(d, rx);
-    SoapySDRDevice_activateStream(d, rx, 0, 0, 0);
+    mtu_ = SoapySDRDevice_getStreamMTU(d, rx ? rx : tx);
+    if (rx) SoapySDRDevice_activateStream(d, rx, 0, 0, 0);
     if (tx) SoapySDRDevice_activateStream(d, tx, 0, 0, 0);
 
     // Читаем фактические значения с устройства (подтверждение, что приняты).
@@ -110,33 +110,32 @@ void PlutoIO::pump() {
         double wt = want_tx_gain_.load();
         if (wt != appl_tx_gain_) { SoapySDRDevice_setGain(dev(dev_), SOAPY_SDR_TX, 0, wt); appl_tx_gain_ = wt; }
 
-        // --- приём ---
-        void* rxbuffs[] = { rxb.data() };
-        int flags = 0;
-        long long timeNs = 0;
-        int sr = SoapySDRDevice_readStream(dev(dev_), str(rx_), rxbuffs,
-                                           M, &flags, &timeNs, 200000);
-        if (sr > 0) {
-            if (flags & SOAPY_SDR_HAS_TIME) { rx_has_time_ = true; last_rx_time_ns_ = timeNs; }
-            SampleVec cf(sr);
-            for (int i = 0; i < sr; ++i)
-                cf[i] = Sample(static_cast<float>(rxb[2 * i]), static_cast<float>(rxb[2 * i + 1]));
-            {
-                std::lock_guard<std::mutex> l(rx_mu_);
-                rx_fifo_.insert(rx_fifo_.end(), cf.begin(), cf.end());
-                // Ограничение буфера, если потребитель не успевает (защита от роста).
-                const size_t cap = 4u * 1024 * 1024;
-                if (rx_fifo_.size() > cap)
-                    rx_fifo_.erase(rx_fifo_.begin(), rx_fifo_.begin() + (rx_fifo_.size() - cap));
+        // --- приём (если есть RX-поток) ---
+        if (rx_) {
+            void* rxbuffs[] = { rxb.data() };
+            int flags = 0;
+            long long timeNs = 0;
+            int sr = SoapySDRDevice_readStream(dev(dev_), str(rx_), rxbuffs,
+                                               M, &flags, &timeNs, 200000);
+            if (sr > 0) {
+                if (flags & SOAPY_SDR_HAS_TIME) { rx_has_time_ = true; last_rx_time_ns_ = timeNs; }
+                SampleVec cf(sr);
+                for (int i = 0; i < sr; ++i)
+                    cf[i] = Sample(static_cast<float>(rxb[2 * i]), static_cast<float>(rxb[2 * i + 1]));
+                {
+                    std::lock_guard<std::mutex> l(rx_mu_);
+                    rx_fifo_.insert(rx_fifo_.end(), cf.begin(), cf.end());
+                    const size_t cap = 4u * 1024 * 1024;
+                    if (rx_fifo_.size() > cap)
+                        rx_fifo_.erase(rx_fifo_.begin(), rx_fifo_.begin() + (rx_fifo_.size() - cap));
+                }
+                rx_cv_.notify_all();
             }
-            rx_cv_.notify_all();
         }
 
-        if (!tx_) continue; // RX-only: передачи нет
+        if (!tx_) { if (!rx_) break; continue; } // RX-only: передачи нет
 
-        // --- передача: данные чата если есть, иначе НУЛИ ---
-        // Поток TX держим непрерывным, чтобы буфер не опустошался (underflow):
-        // короткие OFDM-бурсты тогда излучаются чисто, а не глохнут в паузах.
+        // --- передача: данные из очереди, иначе НУЛИ; непрерывный поток ---
         SampleVec chunk;
         {
             std::lock_guard<std::mutex> l(tx_mu_);
@@ -146,9 +145,6 @@ void PlutoIO::pump() {
                 tx_fifo_.erase(tx_fifo_.begin(), tx_fifo_.begin() + take);
             }
         }
-        // ВСЕГДА пишем полный буфер MTU: данные бурста в начало (масштаб ~2^14,
-        // пишем в int16 с клиппингом), остаток — нули. Это исключает частичные
-        // микро-буферы, на которых короткий бурст глохнет (underflow на стыке).
         size_t got = chunk.size();
         for (size_t i = 0; i < got; ++i) {
             long re = std::lround(chunk[i].real());
@@ -157,24 +153,23 @@ void PlutoIO::pump() {
             txb[2 * i + 1] = static_cast<int16_t>(std::clamp<long>(im, -32767, 32767));
         }
         for (size_t i = got; i < M; ++i) { txb[2 * i] = 0; txb[2 * i + 1] = 0; }
-        {
-            const void* txbuffs[] = { txb.data() };
-            int tflags = 0;
-            long long t = 0;
-            if (rx_has_time_.load()) { // timestamping-прошивка: планируем TX
-                long long earliest = last_rx_time_ns_ + 10000000LL; // +10 мс
+        // Дослыл хвоста при частичной записи -> сплошной поток без разрывов.
+        size_t sent = 0;
+        while (sent < M && running_.load()) {
+            const void* txbuffs[] = { txb.data() + 2 * sent };
+            int tflags = 0; long long t = 0;
+            if (rx_ && rx_has_time_.load()) { // timestamping-прошивка (полудуплекс)
+                long long earliest = last_rx_time_ns_ + 10000000LL;
                 if (tx_time_ns_ < earliest) tx_time_ns_ = earliest;
-                tflags = SOAPY_SDR_HAS_TIME;
-                t = tx_time_ns_;
+                tflags = SOAPY_SDR_HAS_TIME; t = tx_time_ns_;
             }
             int st = SoapySDRDevice_writeStream(dev(dev_), str(tx_), txbuffs,
-                                                M, &tflags, t, 200000);
-            tx_last_ret_ = st;
-            if (st > 0) {
-                if (got > 0) tx_written_.fetch_add(static_cast<long long>(got));
-                tx_time_ns_ += static_cast<long long>(st * ns_per_sample_);
-            }
+                                                M - sent, &tflags, t, 200000);
+            if (st > 0) { sent += st; tx_time_ns_ += static_cast<long long>(st * ns_per_sample_); }
+            else break;
         }
+        tx_last_ret_ = static_cast<int>(sent);
+        if (got > 0) tx_written_.fetch_add(static_cast<long long>(got));
     }
 }
 
@@ -194,8 +189,16 @@ std::string PlutoIO::txStats() const {
 
 int PlutoIO::transmit(const SampleVec& samples) {
     std::lock_guard<std::mutex> l(tx_mu_);
+    // Кап TX-очереди: непрерывная генерация (джаммер) не должна разносить буфер.
+    const size_t cap = 4u * 1024 * 1024;
+    if (tx_fifo_.size() >= cap) return 0;
     tx_fifo_.insert(tx_fifo_.end(), samples.begin(), samples.end());
     return static_cast<int>(samples.size());
+}
+
+size_t PlutoIO::txPending() const {
+    std::lock_guard<std::mutex> l(tx_mu_);
+    return tx_fifo_.size();
 }
 
 int PlutoIO::receive(SampleVec& out, int max_samples, int timeout_ms) {
@@ -223,6 +226,7 @@ int  PlutoIO::transmit(const SampleVec&) { return -1; }
 int  PlutoIO::receive(SampleVec& out, int, int) { out.clear(); return -1; }
 void PlutoIO::setGains(double, double) {}
 std::string PlutoIO::txStats() const { return {}; }
+size_t PlutoIO::txPending() const { return 0; }
 } // namespace sdr
 
 #endif

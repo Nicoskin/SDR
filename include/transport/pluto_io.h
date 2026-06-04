@@ -20,9 +20,11 @@ namespace sdr {
 // Реальная реализация компилируется только при наличии SoapySDR (SDR_HAVE_SOAPY).
 class PlutoIO : public ISampleIO {
 public:
-    // rx_only=true: не поднимать TX-поток (приёмник не излучает; нужно для FM и
-    // снимает нагрузку/нестабильность на высоких Fs).
-    explicit PlutoIO(const RfConfig& rf, bool rx_only = false) : rf_(rf), rx_only_(rx_only) {}
+    // rx_only=true: не поднимать TX-поток (приёмник FM не излучает).
+    // tx_only=true: не поднимать RX-поток (джаммер — только непрерывная передача,
+    //   без readStream, чтобы TX не тормозился и шёл сплошным потоком).
+    explicit PlutoIO(const RfConfig& rf, bool rx_only = false, bool tx_only = false)
+        : rf_(rf), rx_only_(rx_only), tx_only_(tx_only) {}
     ~PlutoIO() override { close(); }
 
     bool open() override;
@@ -33,7 +35,8 @@ public:
 
     std::string lastError() const override { return err_; }
     std::string info() const override { return info_; }
-    std::string txStats() const; // диагностика передачи
+    std::string txStats() const;   // диагностика передачи
+    size_t      txPending() const; // сколько отсчётов ждёт в TX-очереди (для подкачки)
     void setGains(double rx_gain_db, double tx_gain_db) override;
 
 private:
@@ -41,6 +44,7 @@ private:
 
     RfConfig rf_;
     bool     rx_only_ = false;
+    bool     tx_only_ = false;
     void*    dev_ = nullptr;
     void*    rx_  = nullptr;
     void*    tx_  = nullptr;
@@ -57,7 +61,7 @@ private:
     std::condition_variable rx_cv_;
     std::deque<Sample>      rx_fifo_;
 
-    std::mutex         tx_mu_;
+    mutable std::mutex tx_mu_;
     std::deque<Sample> tx_fifo_;
 
     // Передача с таймстемпами (для timestamping-прошивки) + диагностика.
