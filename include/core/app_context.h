@@ -8,7 +8,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
-#include <deque>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -75,32 +74,49 @@ struct SpectrumBuffer {
     std::atomic<int>    rows_target{120};  // сколько строк показывать (высота водопада)
     std::atomic<int>    rows_per_sec{30};  // скорость прокрутки, строк/с (макс ~ SR/FFT)
     std::atomic<double> sample_rate{1e6};  // для расчёта макс. скорости/строк
-    mutable std::mutex  mu;
-    int bins = 0;
-    int rows = 120;
-    std::vector<float> waterfall;   // rows*bins, строка 0 — новейшая (дБ)
-    std::vector<float> latest;      // текущий спектр (дБ), длина bins
+    // Single UI consumer. Read only new rows, newest first. If the UI falls
+    // behind, the ring holds exactly the visible history.
+    struct Update {
+        int bins = 0, rows = 0, head = 0, count = 0;
+        std::vector<float> data;
+    };
 
-    void push(const std::vector<float>& row_db) {
-        std::lock_guard<std::mutex> l(mu);
-        int b = static_cast<int>(row_db.size());
-        int rt = std::clamp(rows_target.load(), 2, 6000);
-        if (b != bins || rt != rows) {
-            bins = b; rows = rt;
-            waterfall.assign(static_cast<size_t>(rows) * std::max(1, bins), -120.0f);
+    void push(const std::vector<float>& row) {
+        if (row.empty()) return;
+        std::lock_guard lock(mu_);
+        int height = std::clamp(rows_target.load(), 2, 6000);
+        if (bins_ != int(row.size()) || height != rows_) {
+            bins_ = int(row.size());
+            rows_ = height;
+            history_.assign(size_t(rows_) * bins_, -120.f);
+            head_ = 0;
+            dirty_ = rows_;
         }
-        if (bins == 0) return;
-        for (int r = rows - 1; r > 0; --r)
-            std::copy_n(&waterfall[static_cast<size_t>(r - 1) * bins], bins,
-                        &waterfall[static_cast<size_t>(r) * bins]);
-        std::copy(row_db.begin(), row_db.end(), waterfall.begin());
-        latest = row_db;
+        head_ = head_ ? head_ - 1 : rows_ - 1;
+        std::copy(row.begin(), row.end(), history_.begin() + head_ * bins_);
+        dirty_ = std::min(rows_, dirty_ + 1);
     }
 
-    void snapshot(std::vector<float>& wf, std::vector<float>& last, int& b, int& r) const {
-        std::lock_guard<std::mutex> l(mu);
-        wf = waterfall; last = latest; b = bins; r = rows;
+    void read(Update& update, bool refresh = false) {
+        std::lock_guard lock(mu_);
+        update.bins = bins_;
+        update.rows = rows_;
+        update.head = head_;
+        update.count = refresh ? rows_ : dirty_;
+        int first = std::min(update.count, rows_ - head_);
+        update.data.resize(size_t(update.count) * bins_);
+        if (update.count) {
+            std::copy_n(history_.begin() + head_ * bins_, first * bins_, update.data.begin());
+            std::copy_n(history_.begin(), (update.count - first) * bins_,
+                        update.data.begin() + first * bins_);
+        }
+        dirty_ = 0;
     }
+
+private:
+    std::mutex mu_;
+    int bins_ = 0, rows_ = 0, head_ = 0, dirty_ = 0;
+    std::vector<float> history_;
 };
 
 // Буфер созвездия (эквализованные QAM-символы). Заполняется радио, читается UI.
@@ -133,7 +149,7 @@ struct AppContext {
     // Сырой RX-поток для спектра (его обрабатывает ОТДЕЛЬНЫЙ поток, чтобы не
     // конкурировать с демодуляцией за CPU). Поток радио сюда только копирует.
     std::mutex         spectrum_in_mu;
-    std::deque<Sample> spectrum_in;
+    SampleVec          spectrum_in;
 
     // Снимок конфига для потока радио (копия под локом).
     RuntimeConfig snapshot() const {

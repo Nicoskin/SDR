@@ -1,7 +1,7 @@
 #include "radio/radio_worker.h"
 
 #include "core/app_context.h"
-#include "dsp/fft.h"
+#include "dsp/spectrum.h"
 #include "mac/mac_layer.h"
 #include "phy/iphy.h"
 #include "transport/isample_io.h"
@@ -35,60 +35,6 @@ CipherKind cipherKindOf(CryptoType t) {
     return CipherKind::None;
 }
 
-// Спектр одного окна в dBFS (абсолютно, относительно полной шкалы int16), fftshift.
-std::vector<float> rowDb(const SampleVec& s, int start, int N) {
-    std::vector<std::complex<double>> win(N, {0.0, 0.0});
-    for (int i = 0; i < N; ++i) {
-        int idx = start + i;
-        if (idx >= 0 && idx < static_cast<int>(s.size()))
-            win[i] = std::complex<double>(s[idx].real(), s[idx].imag());
-    }
-    auto spec = fftshift(fft(win));
-    std::vector<float> db(N, -200.0f);
-    for (int i = 0; i < N && i < static_cast<int>(spec.size()); ++i)
-        db[i] = static_cast<float>(20.0 * std::log10(std::abs(spec[i]) / N / 32768.0 + 1e-12));
-    return db;
-}
-
-// Живой спектр с MAX-HOLD: FFT всех окон блока, удержание максимума по бинам.
-// Строка выталкивается каждые samples_per_row отсчётов сигнала, где
-// samples_per_row = sample_rate / rows_per_sec. То есть скорость прокрутки
-// задаётся в строках/сек относительно сигнала (макс ~ SR/FFT = одна строка/окно).
-void pushSpectrumLive(AppContext* ctx, const SampleVec& rx) {
-    auto& sb = ctx->spectrum;
-    if (!sb.enabled.load() || sb.paused.load() || rx.empty()) return;
-    int N = sb.fft_size.load();
-    if (N < 32) N = 32;
-
-    double sr = sb.sample_rate.load();
-    if (sr <= 0) sr = 1e6;
-    int rps = std::clamp(sb.rows_per_sec.load(), 1, 100000);
-    double samples_per_row = std::max((double)N, sr / rps); // не чаще одной строки на окно
-
-    static std::vector<float> hold;
-    static int hold_n = 0;
-    static double acc = 0.0;
-    if (hold_n != N) { hold.assign(N, -200.0f); hold_n = N; acc = 0; }
-
-    auto fold = [&](int start) {
-        auto db = rowDb(rx, start, N);
-        for (int i = 0; i < N; ++i) hold[i] = std::max(hold[i], db[i]);
-    };
-
-    int last_start = (int)rx.size() - N;
-    if (last_start < 0) { fold(0); acc += rx.size(); }
-    for (int start = 0; start <= last_start; start += N) {
-        fold(start);
-        acc += N;
-        if (acc >= samples_per_row) {
-            sb.push(hold); // абсолютные dBFS, без нормировки -> Jet красит верно
-            std::fill(hold.begin(), hold.end(), -200.0f);
-            acc -= samples_per_row;
-        }
-    }
-    return;
-}
-
 // Медленная прокрутка шумового пола в простое (водопад «жив» без сигнала).
 void pushSpectrumIdle(AppContext* ctx) {
     auto& sb = ctx->spectrum;
@@ -110,18 +56,20 @@ void pushSpectrumIdle(AppContext* ctx) {
 void runSpectrum(AppContext* ctx) {
     using namespace std::chrono;
     auto last_data = steady_clock::now() - seconds(1);
+    SpectrumAnalyzer analyzer;
+    SampleVec chunk;
+    auto& sb = ctx->spectrum;
     while (ctx->running.load() && ctx->radio_run.load()) {
-        SampleVec chunk;
+        chunk.clear();
         {
-            std::lock_guard<std::mutex> l(ctx->spectrum_in_mu);
-            size_t take = std::min(ctx->spectrum_in.size(), (size_t)65536);
-            if (take > 0) {
-                chunk.assign(ctx->spectrum_in.begin(), ctx->spectrum_in.begin() + take);
-                ctx->spectrum_in.erase(ctx->spectrum_in.begin(), ctx->spectrum_in.begin() + take);
-            }
+            std::lock_guard lock(ctx->spectrum_in_mu);
+            chunk.swap(ctx->spectrum_in);
         }
+        if (sb.paused.load()) analyzer.reset();
         if (!chunk.empty()) {
-            pushSpectrumLive(ctx, chunk);
+            if (!sb.paused.load())
+                analyzer.process(chunk, sb.fft_size.load(), sb.sample_rate.load(),
+                                 sb.rows_per_sec.load(), [&](const auto& row) { sb.push(row); });
             last_data = steady_clock::now();
         } else {
             if (duration_cast<milliseconds>(steady_clock::now() - last_data).count() > 200)
@@ -284,13 +232,11 @@ void runRadio(AppContext* ctx) {
         int n = io->receive(rx, rx_chunk, rx_timeout);
         if (n > 0) {
             // Спектр считается в ОТДЕЛЬНОМ потоке — сюда только копируем RX.
-            if (ctx->spectrum.enabled.load()) {
-                std::lock_guard<std::mutex> l(ctx->spectrum_in_mu);
+            if (ctx->spectrum.enabled.load() && !ctx->spectrum.paused.load()) {
+                std::lock_guard lock(ctx->spectrum_in_mu);
+                // Discard stale display backlog only. Demodulation always gets rx.
+                if (ctx->spectrum_in.size() + rx.size() > 262144) ctx->spectrum_in.clear();
                 ctx->spectrum_in.insert(ctx->spectrum_in.end(), rx.begin(), rx.end());
-                size_t cap = (size_t)std::max(1.0, cfg.rf.sample_rate_hz * 2.0); // ~2 c
-                if (ctx->spectrum_in.size() > cap)
-                    ctx->spectrum_in.erase(ctx->spectrum_in.begin(),
-                                           ctx->spectrum_in.begin() + (ctx->spectrum_in.size() - cap));
             }
             last_rx = std::chrono::steady_clock::now();
 

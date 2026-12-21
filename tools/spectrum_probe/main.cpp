@@ -3,7 +3,9 @@
 // Цель: быстро проверить, что Pluto реально принимает и спектр живой.
 #include "transport/pluto_io.h"
 #include "core/runtime_config.h"
-#include "dsp/fft.h"
+#include "dsp/spectrum.h"
+#include "ui/waterfall.h"
+#include <thread>
 
 #include "imgui.h"
 #include "backends/imgui_impl_sdl2.h"
@@ -76,7 +78,6 @@ int main(int argc, char** argv) {
     rf.rx_gain_db = 35;
     char uri[128]; std::snprintf(uri, sizeof(uri), "%s", "ip:192.168.2.1");
 
-    std::unique_ptr<PlutoIO> dev;
     bool running = false;
     std::string status = "не запущено";
 
@@ -87,12 +88,12 @@ int main(int argc, char** argv) {
     int lb = 0;
 
     int N = fftVals[fftIdx];
-    int rows_target = 120, rows = 120;          // высота водопада (регулируется)
-    std::vector<float> waterfall(rows * N, -120.0f);
+    int rows_target = 120;
+    SpectrumBuffer waterfall;
+    waterfall.fft_size = N;
+    Waterfall display(renderer);
     std::vector<float> current(N, -120.0f);
     std::vector<float> freqAxis(N, 0.0f);
-    std::vector<float> hold(N, -200.0f);         // max-hold между строками
-    double acc = 0.0;                            // накопленные отсчёты до строки
     float db_min = -100.0f, db_max = -20.0f;
     bool paused = false;
     double level_dbfs = -120;
@@ -106,56 +107,82 @@ int main(int argc, char** argv) {
     };
     rebuildAxis();
 
+    struct View {
+        std::vector<float> line, x, y;
+        double level = -120;
+        std::string status;
+        bool done = false;
+    } view;
+    std::mutex viewMutex;
+    std::atomic<double> gain{rf.rx_gain_db};
+    std::jthread worker;
+    auto receive = [&](std::stop_token stop, RfConfig settings) {
+        PlutoIO dev(settings);
+        if (!dev.open()) {
+            std::lock_guard lock(viewMutex);
+            view.status = "ОШИБКА: " + dev.lastError();
+            view.done = true;
+            return;
+        }
+        SpectrumAnalyzer analyzer;
+        SampleVec rx;
+        View next;
+        next.status = dev.info();
+        {
+            std::lock_guard lock(viewMutex);
+            view = next;
+        }
+        auto publish = std::chrono::steady_clock::now();
+        while (!stop.stop_requested()) {
+            dev.setGains(gain.load(), settings.tx_gain_db);
+            int n = dev.receive(rx, 65536, 20);
+            if (n <= 0) continue;
+            analyzer.process(rx, waterfall.fft_size.load(), settings.sample_rate_hz,
+                             waterfall.rows_per_sec.load(), [&](const auto& row) {
+                next.line = row;
+                if (!waterfall.paused.load()) waterfall.push(row);
+            });
+            auto now = std::chrono::steady_clock::now();
+            if (now < publish) continue;
+            publish = now + std::chrono::milliseconds(16);
+            double power = 0;
+            for (auto z : rx) power += std::norm(z);
+            next.level = 20 * std::log10(std::sqrt(power / n) / 32768. + 1e-9);
+            next.x.clear();
+            next.y.clear();
+            for (int i = 0; i < n; i += std::max(1, n / 512)) {
+                next.x.push_back(rx[i].real() / 32768.f);
+                next.y.push_back(rx[i].imag() / 32768.f);
+            }
+            std::lock_guard lock(viewMutex);
+            view = next;
+        }
+        dev.close();
+        std::lock_guard lock(viewMutex);
+        view.status = "остановлено";
+        view.done = true;
+    };
+
     bool open = true;
     while (open) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
             ImGui_ImplSDL2_ProcessEvent(&e);
+            if (e.type == SDL_RENDER_DEVICE_RESET) display.clear();
             if (e.type == SDL_QUIT) open = false;
             if (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_CLOSE &&
                 e.window.windowID == SDL_GetWindowID(window)) open = false;
         }
 
-        // --- приём + спектр (STFT max-hold, прокрутка в строках/сек) ---
-        if (running && dev) {
-            SampleVec rx;
-            int n = dev->receive(rx, 65536, 0); // неблокирующе, ограниченно (легче по CPU)
-            if (n > 0) {
-                double pw = 0;
-                for (int i = 0; i < n; ++i)
-                    pw += (double)rx[i].real()*rx[i].real() + (double)rx[i].imag()*rx[i].imag();
-                level_dbfs = 20.0 * std::log10(std::sqrt(pw / n) / 32768.0 + 1e-9);
-
-                // Сырое IQ-облако: прорежаем до ~512 точек, нормируем к полной шкале.
-                int istep = std::max(1, n / 512);
-                iqx.clear(); iqy.clear();
-                for (int i = 0; i < n; i += istep) { iqx.push_back(rx[i].real() / 32768.f); iqy.push_back(rx[i].imag() / 32768.f); }
-
-                double sr = rf.sample_rate_hz; if (sr <= 0) sr = 1e6;
-                double spr = std::max((double)N, sr / std::max(1, rows_per_sec));
-                auto fold = [&](int start) {
-                    std::vector<std::complex<double>> win(N, {0.0, 0.0});
-                    for (int i = 0; i < N; ++i) { int idx = start + i; if (idx < (int)rx.size()) win[i] = {rx[idx].real(), rx[idx].imag()}; }
-                    auto spec = fftshift(fft(win));
-                    for (int i = 0; i < N; ++i) { float db = (float)(20.0*std::log10(std::abs(spec[i])/N/32768.0 + 1e-12)); if (db > hold[i]) hold[i] = db; }
-                };
-                int last_start = (int)rx.size() - N;
-                if (last_start < 0) { fold(0); acc += rx.size(); }
-                for (int start = 0; start <= last_start; start += N) {
-                    fold(start); acc += N;
-                    if (acc >= spr) {
-                        current = hold;
-                        if (!paused) {
-                            if (rows_target != rows) { rows = std::clamp(rows_target, 10, 6000); waterfall.assign((size_t)rows * N, -120.0f); }
-                            for (int r = rows - 1; r > 0; --r) std::copy_n(&waterfall[(r - 1) * N], N, &waterfall[r * N]);
-                            std::copy(hold.begin(), hold.end(), waterfall.begin());
-                        }
-                        std::fill(hold.begin(), hold.end(), -200.0f);
-                        acc -= spr;
-                    }
-                }
-            }
-            dev->setGains(rf.rx_gain_db, rf.tx_gain_db); // живое усиление
+        if (running) {
+            gain = rf.rx_gain_db;
+            std::lock_guard lock(viewMutex);
+            running = !view.done;
+            status = running && worker.get_stop_token().stop_requested() ? "остановка…" : view.status;
+            if (int(view.line.size()) == N) current = view.line;
+            iqx = view.x;
+            iqy = view.y;
+            level_dbfs = view.level;
         }
 
         ImGui_ImplSDLRenderer2_NewFrame();
@@ -188,10 +215,8 @@ int main(int argc, char** argv) {
 
         if (enumCombo("Размер FFT", &fftIdx, fftItems, 4)) {
             N = fftVals[fftIdx];
-            waterfall.assign((size_t)rows * N, -120.0f);
             current.assign(N, -120.0f);
             freqAxis.assign(N, 0.0f);
-            hold.assign(N, -200.0f); acc = 0.0;
             rebuildAxis();
         }
         ImGui::TextUnformatted("Чувствительность, дБ");
@@ -215,6 +240,10 @@ int main(int argc, char** argv) {
         rows_per_sec = std::clamp(rows_per_sec, 1, hardMax);
         sliderInput("Скорость, стр/с##spd", &rows_per_sec, 1, hardMax);
         ImGui::Checkbox("Пауза водопада", &paused);
+        waterfall.paused = paused;
+        waterfall.fft_size = N;
+        waterfall.rows_target = rows_target;
+        waterfall.rows_per_sec = rows_per_sec;
 
         ImGui::Separator();
         if (!running) {
@@ -224,16 +253,19 @@ int main(int argc, char** argv) {
             if (ImGui::Button("Старт", ImVec2(-1, 0))) {
                 rf.pluto_uri = uri;
                 rf.pluto_loopback = lb;
-                dev = std::make_unique<PlutoIO>(rf);
-                if (dev->open()) { running = true; status = dev->info(); }
-                else { status = "ОШИБКА: " + dev->lastError(); dev.reset(); }
+                if (worker.joinable()) worker.join();
+                view = {};
+                view.status = status = "подключение…";
+                running = true;
+                gain = rf.rx_gain_db;
+                worker = std::jthread(receive, rf);
             }
             ImGui::PopStyleColor(3);
         } else {
             ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.65f, 0.18f, 0.18f, 1.0f)); // красный
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.80f, 0.24f, 0.24f, 1.0f));
             ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.50f, 0.14f, 0.14f, 1.0f));
-            if (ImGui::Button("Стоп", ImVec2(-1, 0))) { dev->close(); dev.reset(); running = false; status = "остановлено"; }
+            if (ImGui::Button("Стоп", ImVec2(-1, 0))) worker.request_stop();
             ImGui::PopStyleColor(3);
         }
 
@@ -276,20 +308,18 @@ int main(int argc, char** argv) {
         // Палитра «радуга» + ось частоты (МГц), линии краёв полосы.
         double f0 = rf.rx_freq_hz / 1e6, span = rf.sample_rate_hz / 1e6, bwm = rf.bandwidth_hz / 1e6;
         double xlo = f0 - span / 2, xhi = f0 + span / 2;
-        ImPlot::PushColormap(ImPlotColormap_Jet);
+        bool ready = display.sync(waterfall, db_min, db_max);
         if (ImPlot::BeginPlot("Водопад", ImVec2(-1, -1),
                               ImPlotFlags_NoLegend | ImPlotFlags_NoMouseText)) {
             ImPlot::SetupAxes("частота, МГц", "время",
                               ImPlotAxisFlags_NoGridLines, ImPlotAxisFlags_NoDecorations);
             ImPlot::SetupAxisLimits(ImAxis_X1, xlo, xhi, ImPlotCond_Once);
             ImPlot::SetupAxisLimits(ImAxis_Y1, 0, 1, ImPlotCond_Once);
-            ImPlot::PlotHeatmap("##wf", waterfall.data(), rows, N, db_min, db_max, nullptr,
-                                ImPlotPoint(xlo, 0), ImPlotPoint(xhi, 1));
+            if (ready) display.plot(xlo, xhi);
             double edges[2] = {f0 - bwm / 2, f0 + bwm / 2};
             ImPlot::PlotInfLines("полоса", edges, 2);
             ImPlot::EndPlot();
         }
-        ImPlot::PopColormap();
         ImGui::End();
 
         ImGui::Render();
@@ -299,7 +329,9 @@ int main(int argc, char** argv) {
         SDL_RenderPresent(renderer);
     }
 
-    if (dev) dev->close();
+    worker.request_stop();
+    if (worker.joinable()) worker.join();
+    display.clear();
     ImGui_ImplSDLRenderer2_Shutdown();
     ImGui_ImplSDL2_Shutdown();
     ImPlot::DestroyContext();

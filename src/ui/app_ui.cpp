@@ -1,4 +1,5 @@
 #include "ui/app_ui.h"
+#include "ui/waterfall.h"
 
 #include "core/app_context.h"
 #include "radio/radio_controller.h"
@@ -515,7 +516,7 @@ void drawStatusWindow(AppContext* ctx) {
 
 // --------------------------- Окно спектра ----------------------------------
 
-void drawSpectrumWindow(AppContext* ctx) {
+void drawSpectrumWindow(AppContext* ctx, Waterfall& display) {
     ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.62f,
                                    vp->WorkPos.y + vp->WorkSize.y * 0.64f),
@@ -582,11 +583,8 @@ void drawSpectrumWindow(AppContext* ctx) {
         }
         double xlo = f0 - span / 2, xhi = f0 + span / 2;
 
-        std::vector<float> wf, last;
-        int bins = 0, rows = 0;
-        ctx->spectrum.snapshot(wf, last, bins, rows);
-        ImPlot::PushColormap(ImPlotColormap_Jet); // слабые синие, сильные красные
-        if (bins > 0 &&
+        bool ready = display.sync(ctx->spectrum, dmin, dmax);
+        if (ready &&
             ImPlot::BeginPlot("##waterfall", ImVec2(-1, -1),
                               ImPlotFlags_NoLegend | ImPlotFlags_NoMouseText)) {
             ImPlot::SetupAxes("частота, МГц", "время",
@@ -594,17 +592,14 @@ void drawSpectrumWindow(AppContext* ctx) {
             // Once — задаём начальный вид по частоте, но оставляем зум/панораму.
             ImPlot::SetupAxisLimits(ImAxis_X1, xlo, xhi, ImPlotCond_Once);
             ImPlot::SetupAxisLimits(ImAxis_Y1, 0, 1, ImPlotCond_Once);
-            ImPlot::PlotHeatmap("##wf", wf.data(), rows, bins,
-                                ctx->spectrum.db_min.load(), ctx->spectrum.db_max.load(),
-                                nullptr, ImPlotPoint(xlo, 0), ImPlotPoint(xhi, 1));
+            display.plot(xlo, xhi);
             // Вертикальные линии — края полосы (несущая ± BW/2).
             double edges[2] = {f0 - bwm / 2, f0 + bwm / 2};
             ImPlot::PlotInfLines("полоса", edges, 2);
             ImPlot::EndPlot();
-        } else if (bins == 0) {
+        } else if (!ready) {
             ImGui::TextDisabled("Нет данных (запустите радио и приём).");
         }
-        ImPlot::PopColormap();
 #else
         ImGui::TextDisabled("Спектрограмма недоступна (собрано без ImPlot).");
 #endif
@@ -752,6 +747,7 @@ void runGui(AppContext* ctx, RadioController* radio) {
     ImGui_ImplSDL2_InitForSDLRenderer(window, renderer);
     ImGui_ImplSDLRenderer2_Init(renderer);
 
+    Waterfall display(renderer);
     std::vector<ChatMessage> chat_log;
     bool show_chat = false;
     bool layout_built = std::filesystem::exists("config/sdr_ui.ini"); // не перестраивать, если есть сохранённая раскладка
@@ -760,6 +756,7 @@ void runGui(AppContext* ctx, RadioController* radio) {
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
             ImGui_ImplSDL2_ProcessEvent(&event);
+            if (event.type == SDL_RENDER_DEVICE_RESET) display.clear();
             if (event.type == SDL_QUIT) ctx->running = false;
             if (event.type == SDL_WINDOWEVENT &&
                 event.window.event == SDL_WINDOWEVENT_CLOSE &&
@@ -779,7 +776,7 @@ void runGui(AppContext* ctx, RadioController* radio) {
 
         drawStatusWindow(ctx);
         drawSettingsWindow(ctx, radio, &show_chat);
-        drawSpectrumWindow(ctx);
+        drawSpectrumWindow(ctx, display);
         drawConstellationWindow(ctx);
         if (show_chat) {
             if (!drawChatWindow(ctx, chat_log)) {
@@ -796,6 +793,7 @@ void runGui(AppContext* ctx, RadioController* radio) {
         SDL_RenderPresent(renderer);
     }
 
+    display.clear();
     ImGui_ImplSDLRenderer2_Shutdown();
     ImGui_ImplSDL2_Shutdown();
 #ifdef SDR_HAVE_IMPLOT

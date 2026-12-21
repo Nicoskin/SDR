@@ -132,6 +132,7 @@ endif()
 if(WITH_IMPLOT)
     add_executable(fm_radio
         tools/fm_radio/main.cpp
+        tools/fm_radio/receiver.cpp
         ${SRC_DIR}/transport/pluto_io.cpp
         ${SRC_DIR}/core/runtime_config.cpp
         ${SRC_DIR}/core/ini.cpp
@@ -182,3 +183,52 @@ add_executable(rds_decode
     ${PROJECT_SOURCE_DIR}/lib/dsp/fft.cpp
 )
 target_include_directories(rds_decode PRIVATE ${INCLUDE_DIR} ${PROJECT_SOURCE_DIR}/lib)
+
+# Shared display DSP. No crates or network access required.
+find_program(RUSTC rustc)
+if(RUSTC)
+    set(RUST_DEFAULT ON)
+else()
+    set(RUST_DEFAULT OFF)
+endif()
+option(WITH_RUST_SPECTRUM "Use the Rust FFT for live spectrum displays" ${RUST_DEFAULT})
+add_library(spectrum_dsp INTERFACE)
+target_include_directories(spectrum_dsp INTERFACE ${INCLUDE_DIR} ${LIB_DIR})
+if(WITH_RUST_SPECTRUM)
+    if(NOT RUSTC)
+        message(FATAL_ERROR "WITH_RUST_SPECTRUM requires rustc")
+    endif()
+    set(RUST_LIB "${CMAKE_CURRENT_BINARY_DIR}/libspectrum_dsp.a")
+    add_custom_command(OUTPUT "${RUST_LIB}"
+        COMMAND "${RUSTC}" --edition=2021 --crate-type=staticlib -C opt-level=3
+                -C panic=abort "${PROJECT_SOURCE_DIR}/rust/spectrum.rs" -o "${RUST_LIB}"
+        DEPENDS rust/spectrum.rs VERBATIM)
+    add_custom_target(rust_spectrum DEPENDS "${RUST_LIB}")
+    add_dependencies(spectrum_dsp rust_spectrum)
+    target_compile_definitions(spectrum_dsp INTERFACE SDR_RUST_SPECTRUM=1)
+    target_link_libraries(spectrum_dsp INTERFACE "${RUST_LIB}" ${CMAKE_DL_LIBS})
+endif()
+message(STATUS "Rust spectrum: ${WITH_RUST_SPECTRUM}")
+target_link_libraries(sdr PRIVATE spectrum_dsp)
+if(WITH_IMPLOT)
+    target_link_libraries(spectrum_probe PRIVATE spectrum_dsp)
+endif()
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(spectrum_test tests/spectrum_test.cpp lib/dsp/fft.cpp)
+    target_link_libraries(spectrum_test PRIVATE spectrum_dsp)
+    add_test(NAME spectrum COMMAND spectrum_test)
+    if(WITH_IMPLOT)
+        add_executable(fm_receiver_test tests/fm_receiver_test.cpp tools/fm_radio/receiver.cpp
+                       lib/dsp/fft.cpp lib/rds/rds.cpp)
+        target_include_directories(fm_receiver_test PRIVATE tools/fm_radio ${INCLUDE_DIR} ${LIB_DIR})
+        target_link_libraries(fm_receiver_test PRIVATE ${SDL2_LIBRARIES})
+        add_test(NAME fm_receiver COMMAND fm_receiver_test)
+        add_executable(waterfall_test tests/waterfall_test.cpp)
+        target_compile_definitions(waterfall_test PRIVATE SDR_HAVE_IMPLOT=1)
+        target_include_directories(waterfall_test PRIVATE ${INCLUDE_DIR})
+        target_link_libraries(waterfall_test PRIVATE imgui implot ${SDL2_LIBRARIES})
+        add_test(NAME waterfall COMMAND waterfall_test)
+    endif()
+endif()
